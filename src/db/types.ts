@@ -24,6 +24,7 @@ export interface WeddingRow {
   draft_content_json: string;
   published_revision_id: string | null;
   retention_days: number;
+  purged_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -143,6 +144,7 @@ export interface GuestImportRow {
   wedding_id: string;
   status: "in_progress" | "previewed" | "committed" | "failed";
   request_fingerprint: string;
+  lease_generation: number;
   counts_json: string;
   errors_json: string;
   result_json: string;

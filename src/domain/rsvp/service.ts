@@ -29,6 +29,24 @@ export type SubmitRsvpResult =
     }
   | { ok: false; status: 400 | 404 | 409; error: string; message: string };
 
+const ACTIVE_RSVP_AUTH_GUARD_SQL = `
+  EXISTS (
+    SELECT 1
+    FROM invitation_tokens t
+    JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+    JOIN weddings w ON w.id = t.wedding_id
+    JOIN guest_events ge ON ge.guest_id = g.id AND ge.wedding_id = w.id AND ge.event_id = ?
+    WHERE t.id = ?
+      AND t.wedding_id = ?
+      AND t.guest_id = ?
+      AND t.revoked_at IS NULL
+      AND (t.expires_at IS NULL OR t.expires_at > ?)
+      AND g.active = 1
+      AND w.status = 'published'
+      AND w.published_revision_id = ?
+  )
+`;
+
 export async function submitPublicRsvp(
   db: D1Database,
   input: SubmitRsvpInput,
@@ -115,32 +133,19 @@ export async function submitPublicRsvp(
     };
   }
 
-  // Re-verify token is still active at write time
-  const nowIso = new Date().toISOString();
-  const stillActive = await db
-    .prepare(
-      `SELECT id FROM invitation_tokens
-       WHERE id = ? AND wedding_id = ? AND revoked_at IS NULL
-         AND (expires_at IS NULL OR expires_at > ?)`,
-    )
-    .bind(ctx.invite.id, ctx.wedding.id, nowIso)
-    .first<{ id: string }>();
-
-  if (!stillActive) {
-    return {
-      ok: false,
-      status: 404,
-      error: "INVITATION_NOT_FOUND",
-      message: "Invitation is no longer active",
-    };
-  }
-
+  // Determine canonical stable RSVP ID: reuse existing legacy row ID if present,
+  // otherwise derive deterministically from (wedding_id, guest_id, event_id) so concurrent initial writes return the exact same ID.
   const existingRsvp = await db
     .prepare("SELECT id FROM rsvps WHERE wedding_id = ? AND guest_id = ? AND event_id = ?")
     .bind(ctx.wedding.id, ctx.guest.id, input.eventId)
     .first<{ id: string }>();
 
-  const rsvpId = existingRsvp?.id ?? `rsv_${crypto.randomUUID()}`;
+  const deterministicId = `rsv_${(
+    await sha256Hex(`${ctx.wedding.id}:${ctx.guest.id}:${input.eventId}`)
+  ).slice(0, 24)}`;
+  const rsvpId = existingRsvp?.id ?? deterministicId;
+
+  const nowIso = new Date().toISOString();
   const responseDto = {
     id: rsvpId,
     eventId: input.eventId,
@@ -150,13 +155,17 @@ export async function submitPublicRsvp(
     updatedAt: nowIso,
   };
 
+  let batchRes: D1Result[];
   try {
-    await runAtomicBatch(db, [
+    // Atomic commit-time guard: BOTH rsvp_requests and rsvps ONLY write if token, guest, published revision, and event scope are STILL active inside the SQLite transaction.
+    batchRes = await runAtomicBatch(db, [
       db
         .prepare(
           `INSERT INTO rsvp_requests (
             id, wedding_id, guest_id, event_id, request_id, payload_hash, response_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE ${ACTIVE_RSVP_AUTH_GUARD_SQL}`,
         )
         .bind(
           `rreq_${crypto.randomUUID()}`,
@@ -167,12 +176,20 @@ export async function submitPublicRsvp(
           payloadHash,
           JSON.stringify(responseDto),
           nowIso,
+          input.eventId,
+          ctx.invite.id,
+          ctx.wedding.id,
+          ctx.guest.id,
+          nowIso,
+          ctx.revision.id,
         ),
       db
         .prepare(
           `INSERT INTO rsvps (
             id, wedding_id, guest_id, invite_id, event_id, status, party_size, note, last_request_id, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE ${ACTIVE_RSVP_AUTH_GUARD_SQL}
           ON CONFLICT(wedding_id, guest_id, event_id) DO UPDATE SET
             invite_id = excluded.invite_id,
             status = excluded.status,
@@ -192,12 +209,17 @@ export async function submitPublicRsvp(
           cleanNote,
           input.requestId,
           nowIso,
+          input.eventId,
+          ctx.invite.id,
+          ctx.wedding.id,
+          ctx.guest.id,
+          nowIso,
+          ctx.revision.id,
         ),
     ]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("UNIQUE")) {
-      // Concurrent duplicate request_id won the race; replay or return 409
       const raced = await db
         .prepare(
           `SELECT * FROM rsvp_requests
@@ -222,6 +244,16 @@ export async function submitPublicRsvp(
       }
     }
     throw err;
+  }
+
+  // If either guarded statement wrote 0 rows, permission was revoked/expired/archived/modified right before commit
+  if ((batchRes[0]?.meta.changes ?? 0) === 0 || (batchRes[1]?.meta.changes ?? 0) === 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: "INVITATION_NOT_FOUND",
+      message: "Invitation or event permission is no longer active",
+    };
   }
 
   await recordAuditEvent(db, {

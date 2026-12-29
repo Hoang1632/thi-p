@@ -185,6 +185,7 @@ async function loadCommittedInviteSummaries(
 }
 
 const IN_PROGRESS_STALE_MS = 30_000;
+const LEASE_GUARD_SQL = `EXISTS (SELECT 1 FROM guest_imports WHERE id = ? AND status = 'in_progress' AND lease_generation = ?)`;
 
 export async function commitGuestImport(
   db: D1Database,
@@ -209,20 +210,22 @@ export async function commitGuestImport(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   let importId = `imp_${crypto.randomUUID()}`;
+  let myLeaseGeneration = 1;
 
-  // Step 1: Reserve idempotency key BEFORE mutating any guest rows
+  // Step 1: Reserve idempotency key with fenced lease_generation BEFORE mutating any guest rows
   let reservedFresh = false;
   try {
     await db
       .prepare(
         `INSERT INTO guest_imports (
-          id, wedding_id, status, request_fingerprint, counts_json, errors_json, result_json,
-          idempotency_key, created_by, created_at, updated_at
-        ) VALUES (?, ?, 'in_progress', ?, '{}', '[]', '{}', ?, ?, ?, ?)`,
+          id, wedding_id, status, request_fingerprint, lease_generation,
+          counts_json, errors_json, result_json, idempotency_key, created_by, created_at, updated_at
+        ) VALUES (?, ?, 'in_progress', ?, 1, '{}', '[]', '{}', ?, ?, ?, ?)`,
       )
       .bind(importId, weddingId, requestFingerprint, input.idempotencyKey, actorId, nowIso, nowIso)
       .run();
     reservedFresh = true;
+    myLeaseGeneration = 1;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (!msg.includes("UNIQUE")) {
@@ -283,14 +286,16 @@ export async function commitGuestImport(
           message: "An import with this idempotencyKey is currently executing",
         };
       }
+      // Atomically reclaim stale lease and increment lease_generation to fence out the stalled worker
       const claimed = await db
         .prepare(
-          `UPDATE guest_imports SET updated_at = ?
-           WHERE id = ? AND status = 'in_progress' AND updated_at = ?
-           RETURNING id`,
+          `UPDATE guest_imports
+           SET lease_generation = lease_generation + 1, updated_at = ?
+           WHERE id = ? AND status = 'in_progress' AND lease_generation = ? AND updated_at = ?
+           RETURNING id, lease_generation`,
         )
-        .bind(nowIso, existing.id, existing.updated_at)
-        .first<{ id: string }>();
+        .bind(nowIso, existing.id, existing.lease_generation, existing.updated_at)
+        .first<{ id: string; lease_generation: number }>();
       if (!claimed) {
         return {
           ok: false,
@@ -300,16 +305,17 @@ export async function commitGuestImport(
         };
       }
       importId = existing.id;
+      myLeaseGeneration = claimed.lease_generation;
     } else if (existing.status === "failed") {
-      // Atomically claim retry/resume from failed state
       const claimed = await db
         .prepare(
-          `UPDATE guest_imports SET status = 'in_progress', updated_at = ?
-           WHERE id = ? AND status = 'failed'
-           RETURNING id`,
+          `UPDATE guest_imports
+           SET status = 'in_progress', lease_generation = lease_generation + 1, updated_at = ?
+           WHERE id = ? AND status = 'failed' AND lease_generation = ?
+           RETURNING id, lease_generation`,
         )
-        .bind(nowIso, existing.id)
-        .first<{ id: string }>();
+        .bind(nowIso, existing.id, existing.lease_generation)
+        .first<{ id: string; lease_generation: number }>();
       if (!claimed) {
         return {
           ok: false,
@@ -319,8 +325,10 @@ export async function commitGuestImport(
         };
       }
       importId = existing.id;
+      myLeaseGeneration = claimed.lease_generation;
     } else {
       importId = existing.id;
+      myLeaseGeneration = existing.lease_generation;
     }
   }
 
@@ -339,43 +347,79 @@ export async function commitGuestImport(
     const completedRows = new Set(completedRes.results.map((item) => item.row_number));
     const parsed = validateGuestCsv(input.csv, new Set(eventSlugToId.keys()), existingFirstByName);
 
-    const remainingRows = parsed.validRows.filter((row) => !completedRows.has(row.rowNumber));
-
-    // Reject ambiguous overwrite_existing matches instead of arbitrarily picking one guest by name
+    // Reject ambiguous overwrite_existing matches BEFORE mutating any rows:
+    // (a) Duplicate display_name appearing multiple times in the CSV input (same or different chunks)
+    // (b) Multiple existing active guests in DB sharing the same display_name
     if (input.duplicateStrategy === "overwrite_existing") {
-      const ambiguous: Array<{ rowNumber: number; displayName: string; matchCount: number }> = [];
-      for (const row of remainingRows) {
+      const inputRowsByName = new Map<string, { displayName: string; rowNumbers: number[] }>();
+      for (const row of parsed.validRows) {
+        const key = normalizeNameKey(row.displayName);
+        const entry = inputRowsByName.get(key) ?? { displayName: row.displayName, rowNumbers: [] };
+        entry.rowNumbers.push(row.rowNumber);
+        inputRowsByName.set(key, entry);
+      }
+
+      const duplicateInputRows: Array<{ displayName: string; rowNumbers: number[] }> = [];
+      for (const entry of inputRowsByName.values()) {
+        if (entry.rowNumbers.length > 1) {
+          duplicateInputRows.push(entry);
+        }
+      }
+
+      const ambiguousDbMatches: Array<{ rowNumber: number; displayName: string; matchCount: number }> = [];
+      for (const row of parsed.validRows) {
+        if (completedRows.has(row.rowNumber)) continue;
         const matches = existingIdsByName.get(normalizeNameKey(row.displayName)) ?? [];
         if (matches.length > 1) {
-          ambiguous.push({
+          ambiguousDbMatches.push({
             rowNumber: row.rowNumber,
             displayName: row.displayName,
             matchCount: matches.length,
           });
         }
       }
-      if (ambiguous.length > 0) {
+
+      if (duplicateInputRows.length > 0 || ambiguousDbMatches.length > 0) {
         await db
-          .prepare("UPDATE guest_imports SET status = 'failed', updated_at = ? WHERE id = ?")
-          .bind(new Date().toISOString(), importId)
+          .prepare(
+            "UPDATE guest_imports SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'in_progress' AND lease_generation = ?",
+          )
+          .bind(new Date().toISOString(), importId, myLeaseGeneration)
           .run();
         return {
           ok: false,
           status: 409,
           error: "AMBIGUOUS_DUPLICATE",
           message:
-            "Cannot overwrite_existing when multiple existing guests share the same display_name",
-          details: { ambiguous },
+            duplicateInputRows.length > 0
+              ? "CSV contains duplicate display_name rows under overwrite_existing; deduplicate input or use create_separate"
+              : "Cannot overwrite_existing when multiple existing guests share the same display_name",
+          details: {
+            ...(duplicateInputRows.length > 0 ? { duplicateInputRows } : {}),
+            ...(ambiguousDbMatches.length > 0 ? { ambiguous: ambiguousDbMatches } : {}),
+          },
         };
       }
     }
 
-    // Step 3: Process remaining rows in atomic chunks of 50 (500 rows = only 10 D1 batch queries!)
+    const remainingRows = parsed.validRows.filter((row) => !completedRows.has(row.rowNumber));
+
+    // Step 3: Process remaining rows in atomic fenced chunks of 50 (500 rows = 10 D1 batch queries)
     const CHUNK_SIZE = 50;
     for (let start = 0; start < remainingRows.length; start += CHUNK_SIZE) {
       const chunk = remainingRows.slice(start, start + CHUNK_SIZE);
-      const statements: D1PreparedStatement[] = [];
       const chunkIso = new Date().toISOString();
+
+      // First statement in the batch refreshes lease heartbeat ONLY if we still own myLeaseGeneration
+      const statements: D1PreparedStatement[] = [
+        db
+          .prepare(
+            `UPDATE guest_imports
+             SET updated_at = ?
+             WHERE id = ? AND status = 'in_progress' AND lease_generation = ?`,
+          )
+          .bind(chunkIso, importId, myLeaseGeneration),
+      ];
 
       for (const row of chunk) {
         const targetEventIds =
@@ -396,7 +440,7 @@ export async function commitGuestImport(
               .prepare(
                 `UPDATE guests
                  SET salutation = ?, party_size_limit = ?, contact_phone = ?, facebook_url = ?, notes = ?, updated_at = ?
-                 WHERE id = ? AND wedding_id = ?`,
+                 WHERE id = ? AND wedding_id = ? AND ${LEASE_GUARD_SQL}`,
               )
               .bind(
                 row.salutation,
@@ -407,20 +451,25 @@ export async function commitGuestImport(
                 chunkIso,
                 existingGuestId,
                 weddingId,
+                importId,
+                myLeaseGeneration,
               ),
           );
           statements.push(
             db
-              .prepare("DELETE FROM guest_events WHERE guest_id = ? AND wedding_id = ?")
-              .bind(existingGuestId, weddingId),
+              .prepare(
+                `DELETE FROM guest_events WHERE guest_id = ? AND wedding_id = ? AND ${LEASE_GUARD_SQL}`,
+              )
+              .bind(existingGuestId, weddingId, importId, myLeaseGeneration),
           );
           for (const evtId of targetEventIds) {
             statements.push(
               db
                 .prepare(
-                  "INSERT OR IGNORE INTO guest_events (guest_id, event_id, wedding_id) VALUES (?, ?, ?)",
+                  `INSERT OR IGNORE INTO guest_events (guest_id, event_id, wedding_id)
+                   SELECT ?, ?, ? WHERE ${LEASE_GUARD_SQL}`,
                 )
-                .bind(existingGuestId, evtId, weddingId),
+                .bind(existingGuestId, evtId, weddingId, importId, myLeaseGeneration),
             );
           }
 
@@ -433,20 +482,22 @@ export async function commitGuestImport(
             const tokenHash = await sha256Hex(rawToken);
             const encrypted = await encryptToken(rawToken, env.TOKEN_ENCRYPTION_KEY);
             inviteId = `inv_${crypto.randomUUID()}`;
-            // Revoke any stale expired unrevoked tokens before inserting new active token
             statements.push(
               db
                 .prepare(
-                  "UPDATE invitation_tokens SET revoked_at = ? WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL",
+                  `UPDATE invitation_tokens
+                   SET revoked_at = ?
+                   WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL AND ${LEASE_GUARD_SQL}`,
                 )
-                .bind(chunkIso, weddingId, existingGuestId),
+                .bind(chunkIso, weddingId, existingGuestId, importId, myLeaseGeneration),
             );
             statements.push(
               db
                 .prepare(
                   `INSERT INTO invitation_tokens (
                     id, wedding_id, guest_id, token_hash, token_ciphertext, token_iv, expires_at
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                  )
+                  SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${LEASE_GUARD_SQL}`,
                 )
                 .bind(
                   inviteId,
@@ -456,6 +507,8 @@ export async function commitGuestImport(
                   encrypted.ciphertext,
                   encrypted.iv,
                   input.expiresAt ?? null,
+                  importId,
+                  myLeaseGeneration,
                 ),
             );
           }
@@ -464,9 +517,17 @@ export async function commitGuestImport(
             db
               .prepare(
                 `INSERT INTO guest_import_items (import_id, wedding_id, row_number, guest_id, invite_id, action)
-                 VALUES (?, ?, ?, ?, ?, 'updated')`,
+                 SELECT ?, ?, ?, ?, ?, 'updated' WHERE ${LEASE_GUARD_SQL}`,
               )
-              .bind(importId, weddingId, row.rowNumber, existingGuestId, inviteId),
+              .bind(
+                importId,
+                weddingId,
+                row.rowNumber,
+                existingGuestId,
+                inviteId,
+                importId,
+                myLeaseGeneration,
+              ),
           );
         } else {
           const guestId = `gst_${crypto.randomUUID()}`;
@@ -481,7 +542,8 @@ export async function commitGuestImport(
                 `INSERT INTO guests (
                   id, wedding_id, display_name, salutation, party_size_limit,
                   contact_phone, facebook_url, notes, active, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE ${LEASE_GUARD_SQL}`,
               )
               .bind(
                 guestId,
@@ -494,6 +556,8 @@ export async function commitGuestImport(
                 row.notes,
                 chunkIso,
                 chunkIso,
+                importId,
+                myLeaseGeneration,
               ),
           );
 
@@ -501,18 +565,19 @@ export async function commitGuestImport(
             db
               .prepare(
                 `INSERT OR IGNORE INTO invitations (id, wedding_id, guest_id, created_at)
-                 VALUES (?, ?, ?, ?)`,
+                 SELECT ?, ?, ?, ? WHERE ${LEASE_GUARD_SQL}`,
               )
-              .bind(`invid_${guestId}`, weddingId, guestId, chunkIso),
+              .bind(`invid_${guestId}`, weddingId, guestId, chunkIso, importId, myLeaseGeneration),
           );
 
           for (const evtId of targetEventIds) {
             statements.push(
               db
                 .prepare(
-                  "INSERT OR IGNORE INTO guest_events (guest_id, event_id, wedding_id) VALUES (?, ?, ?)",
+                  `INSERT OR IGNORE INTO guest_events (guest_id, event_id, wedding_id)
+                   SELECT ?, ?, ? WHERE ${LEASE_GUARD_SQL}`,
                 )
-                .bind(guestId, evtId, weddingId),
+                .bind(guestId, evtId, weddingId, importId, myLeaseGeneration),
             );
           }
 
@@ -521,7 +586,8 @@ export async function commitGuestImport(
               .prepare(
                 `INSERT INTO invitation_tokens (
                   id, wedding_id, guest_id, token_hash, token_ciphertext, token_iv, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${LEASE_GUARD_SQL}`,
               )
               .bind(
                 inviteId,
@@ -531,6 +597,8 @@ export async function commitGuestImport(
                 encrypted.ciphertext,
                 encrypted.iv,
                 input.expiresAt ?? null,
+                importId,
+                myLeaseGeneration,
               ),
           );
 
@@ -538,17 +606,34 @@ export async function commitGuestImport(
             db
               .prepare(
                 `INSERT INTO guest_import_items (import_id, wedding_id, row_number, guest_id, invite_id, action)
-                 VALUES (?, ?, ?, ?, ?, 'created')`,
+                 SELECT ?, ?, ?, ?, ?, 'created' WHERE ${LEASE_GUARD_SQL}`,
               )
-              .bind(importId, weddingId, row.rowNumber, guestId, inviteId),
+              .bind(
+                importId,
+                weddingId,
+                row.rowNumber,
+                guestId,
+                inviteId,
+                importId,
+                myLeaseGeneration,
+              ),
           );
         }
       }
 
-      await runAtomicBatch(db, statements);
+      const batchResults = await runAtomicBatch(db, statements);
+      if ((batchResults[0]?.meta.changes ?? 0) === 0) {
+        // Stale worker lost its fenced lease; 0 rows were written by any guarded statement
+        return {
+          ok: false,
+          status: 409,
+          error: "IMPORT_LEASE_LOST",
+          message: "Import lease was reclaimed by another worker; stale write aborted safely",
+        };
+      }
     }
 
-    // Step 4: Hydrate complete committed result in 1 query & mark import committed
+    // Step 4: Hydrate complete committed result in 1 query & mark import committed (fenced by lease_generation)
     const invites = await loadCommittedInviteSummaries(db, env, weddingId, importId);
     const createdCount = invites.filter((i) => i.action === "created").length;
     const updatedCount = invites.filter((i) => i.action === "updated").length;
@@ -561,11 +646,11 @@ export async function commitGuestImport(
       duplicateWarnings: parsed.duplicateWarnings.length,
     };
 
-    await db
+    const finalizeRes = await db
       .prepare(
         `UPDATE guest_imports
          SET status = 'committed', counts_json = ?, errors_json = ?, result_json = ?, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'in_progress' AND lease_generation = ?`,
       )
       .bind(
         JSON.stringify(counts),
@@ -573,8 +658,18 @@ export async function commitGuestImport(
         JSON.stringify({ duplicateWarnings: parsed.duplicateWarnings }),
         new Date().toISOString(),
         importId,
+        myLeaseGeneration,
       )
       .run();
+
+    if ((finalizeRes.meta.changes ?? 0) === 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: "IMPORT_LEASE_LOST",
+        message: "Import lease was reclaimed before finalization",
+      };
+    }
 
     await recordAuditEvent(db, {
       actorId,
@@ -598,10 +693,12 @@ export async function commitGuestImport(
       invites,
     };
   } catch (err) {
-    // Mark import failed cleanly so retry with the same idempotencyKey resumes from guest_import_items
+    // Only mark failed if WE still own myLeaseGeneration (never clobber another worker's active reclaim)
     await db
-      .prepare("UPDATE guest_imports SET status = 'failed', updated_at = ? WHERE id = ?")
-      .bind(new Date().toISOString(), importId)
+      .prepare(
+        "UPDATE guest_imports SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'in_progress' AND lease_generation = ?",
+      )
+      .bind(new Date().toISOString(), importId, myLeaseGeneration)
       .run()
       .catch(() => {});
     throw err;

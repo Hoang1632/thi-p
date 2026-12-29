@@ -1,9 +1,11 @@
--- Wedding Core V1.1 — Migration 0002: Dot Review P0/P1 Remediations
--- 1. Stable invitation identity (invitations) + partial unique index for active tokens
--- 2. Stable guest-keyed rsvps (UNIQUE(wedding_id, guest_id, event_id)) + rsvp_requests idempotency log
--- 3. Guest-keyed wishes with payload_hash conflict detection
--- 4. Durable/resumable guest_imports (in_progress + request_fingerprint) + guest_import_items
--- 5. Delivery jobs request_fingerprint for idempotency conflict detection
+-- Wedding Core V1.1 — Migration 0002: Dot Review P0/P1 Remediations (V1-upgrade safe)
+-- 1. Stable invitation identity (invitations)
+-- 2. Deterministic revocation of superseded active V1 tokens per (wedding_id, guest_id) without deleting rows,
+--    followed by partial unique index enforcing <=1 active token per guest
+-- 3. Stable guest-keyed rsvps (preserving latest RSVP per guest/event) + rsvp_requests idempotency log
+-- 4. Guest-keyed wishes preserving V1 wishes + payload_hash column
+-- 5. Durable/resumable guest_imports + guest_import_items backfilled from V1 result_json.inviteIds
+-- 6. Delivery jobs request_fingerprint for idempotency conflict detection
 
 CREATE TABLE IF NOT EXISTS invitations (
   id TEXT PRIMARY KEY,
@@ -18,6 +20,25 @@ CREATE TABLE IF NOT EXISTS invitations (
 INSERT OR IGNORE INTO invitations (id, wedding_id, guest_id, created_at)
 SELECT 'invid_' || g.id, g.wedding_id, g.id, g.created_at
 FROM guests g;
+
+-- V1 schema allowed multiple non-revoked tokens for the same (wedding_id, guest_id).
+-- Deterministically revoke older superseded tokens (keeping the newest by created_at DESC, id DESC)
+-- without deleting any rows so historical references and audit trails remain intact.
+UPDATE invitation_tokens
+SET revoked_at = COALESCE(revoked_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+WHERE revoked_at IS NULL
+  AND id NOT IN (
+    SELECT id FROM (
+      SELECT id,
+             ROW_NUMBER() OVER (
+               PARTITION BY wedding_id, guest_id
+               ORDER BY created_at DESC, id DESC
+             ) AS rn
+      FROM invitation_tokens
+      WHERE revoked_at IS NULL
+    )
+    WHERE rn = 1
+  );
 
 -- Enforce at most one non-revoked token per guest per wedding (guards concurrent issue/reissue)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invitation_tokens_one_active_per_guest
@@ -41,14 +62,22 @@ CREATE TABLE IF NOT EXISTS rsvps_v2 (
   FOREIGN KEY (event_id, wedding_id) REFERENCES wedding_events(id, wedding_id) ON DELETE CASCADE
 );
 
+-- Deterministically preserve the most recently updated RSVP per (wedding_id, guest_id, event_id)
 INSERT OR IGNORE INTO rsvps_v2 (
   id, wedding_id, guest_id, invite_id, event_id, status, party_size, note, last_request_id, updated_at
 )
-SELECT
-  r.id, r.wedding_id, t.guest_id, r.invite_id, r.event_id, r.status, r.party_size, r.note, r.last_request_id, r.updated_at
-FROM rsvps r
-JOIN invitation_tokens t ON t.id = r.invite_id AND t.wedding_id = r.wedding_id
-ORDER BY r.updated_at DESC;
+SELECT id, wedding_id, guest_id, invite_id, event_id, status, party_size, note, last_request_id, updated_at
+FROM (
+  SELECT
+    r.id, r.wedding_id, t.guest_id, r.invite_id, r.event_id, r.status, r.party_size, r.note, r.last_request_id, r.updated_at,
+    ROW_NUMBER() OVER (
+      PARTITION BY r.wedding_id, t.guest_id, r.event_id
+      ORDER BY r.updated_at DESC, r.id DESC
+    ) AS rn
+  FROM rsvps r
+  JOIN invitation_tokens t ON t.id = r.invite_id AND t.wedding_id = r.wedding_id
+)
+WHERE rn = 1;
 
 DROP TABLE rsvps;
 ALTER TABLE rsvps_v2 RENAME TO rsvps;
@@ -71,7 +100,7 @@ CREATE TABLE IF NOT EXISTS rsvp_requests (
   FOREIGN KEY (event_id, wedding_id) REFERENCES wedding_events(id, wedding_id) ON DELETE CASCADE
 );
 
--- Rebuild wishes keyed by guest_id with payload_hash
+-- Rebuild wishes keyed by guest_id with payload_hash (preserves existing V1 wishes)
 CREATE TABLE IF NOT EXISTS wishes_v2 (
   id TEXT PRIMARY KEY,
   wedding_id TEXT NOT NULL REFERENCES weddings(id) ON DELETE CASCADE,
@@ -140,6 +169,22 @@ CREATE TABLE IF NOT EXISTS guest_import_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_guest_import_items_wedding ON guest_import_items(wedding_id, import_id);
+
+-- Backfill guest_import_items from V1 guest_imports.result_json.inviteIds where present
+INSERT OR IGNORE INTO guest_import_items (import_id, wedding_id, row_number, guest_id, invite_id, action, created_at)
+SELECT
+  gi.id,
+  gi.wedding_id,
+  CAST(je.key AS INTEGER) + 2,
+  t.guest_id,
+  t.id,
+  'created',
+  gi.created_at
+FROM guest_imports gi,
+     json_each(gi.result_json, '$.inviteIds') AS je
+JOIN invitation_tokens t ON t.id = je.value AND t.wedding_id = gi.wedding_id
+WHERE json_valid(gi.result_json)
+  AND json_type(gi.result_json, '$.inviteIds') = 'array';
 
 -- Track request fingerprint on delivery_jobs to reject mismatched idempotency key reuse with 409
 ALTER TABLE delivery_jobs ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT '';

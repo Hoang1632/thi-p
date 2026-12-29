@@ -12,7 +12,7 @@ import {
 } from "../security/tokens";
 import { checkRateLimit, runLifecycleCleanup } from "../security/rate-limit";
 import { createAdminSession, revokeAdminSession } from "../auth/session";
-import { requireAdminAuth } from "../auth/permissions";
+import { assertWeddingMembership, requireAdminAuth } from "../auth/permissions";
 import { recordAuditEvent } from "../db/queries";
 import type { StudioUserRow } from "../db/types";
 
@@ -255,15 +255,28 @@ export function createAdminAuthRoutes() {
     );
   });
 
-  // Retention & TTL cleanup endpoint (studio_admin only)
+  // Retention & TTL cleanup endpoint (studio_admin for global cleanup, or wedding owner for single weddingId)
   router.post("/cleanup", requireAdminAuth, async (c) => {
     const admin = c.get("adminUser");
-    if (admin.role !== "studio_admin") {
-      return c.json({ error: "FORBIDDEN", message: "Only studio_admin can run cleanup" }, 403);
+    const rawBody = await c.req.json().catch(() => ({}));
+    const weddingId =
+      rawBody && typeof rawBody === "object" && typeof (rawBody as { weddingId?: unknown }).weddingId === "string"
+        ? (rawBody as { weddingId: string }).weddingId
+        : undefined;
+
+    if (weddingId) {
+      const membership = await assertWeddingMembership(c.env.DB, admin, weddingId, ["owner"]);
+      if (!membership) {
+        return c.json({ error: "FORBIDDEN", message: "Owner permission required for wedding cleanup" }, 403);
+      }
+    } else if (admin.role !== "studio_admin") {
+      return c.json({ error: "FORBIDDEN", message: "Only studio_admin can run global cleanup" }, 403);
     }
-    const result = await runLifecycleCleanup(c.env.DB);
+
+    const result = await runLifecycleCleanup(c.env.DB, weddingId ? { weddingId } : undefined);
     await recordAuditEvent(c.env.DB, {
       actorId: admin.id,
+      weddingId: weddingId ?? null,
       eventType: "maintenance.cleanup_executed",
       metadata: result,
     });

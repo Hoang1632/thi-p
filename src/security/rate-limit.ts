@@ -47,8 +47,14 @@ export async function checkRateLimit(
 
 /**
  * Purge expired rate-limit buckets, expired/revoked sessions, and archived weddings past retention_days.
+ * - Atomically tombstones each archived wedding with purged_at to guard archive/unarchive & concurrent cleanup races.
+ * - Scrubs ALL guest PII including guest names stored in guest_imports.result_json / errors_json.
+ * - Strictly idempotent: a purged wedding is NEVER counted a second time.
  */
-export async function runLifecycleCleanup(db: D1Database): Promise<{
+export async function runLifecycleCleanup(
+  db: D1Database,
+  options?: { weddingId?: string },
+): Promise<{
   deletedBuckets: number;
   deletedSessions: number;
   purgedArchivedWeddings: number;
@@ -67,19 +73,48 @@ export async function runLifecycleCleanup(db: D1Database): Promise<{
       .run(),
   ]);
 
-  // Identify archived weddings whose retention window has elapsed
-  const expiredWeddings = await db
-    .prepare(
-      `SELECT id FROM weddings
-       WHERE status = 'archived'
-         AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)`,
-    )
-    .bind(nowIso)
-    .all<{ id: string }>();
+  const expiredWeddings = options?.weddingId
+    ? await db
+        .prepare(
+          `SELECT id FROM weddings
+           WHERE id = ?
+             AND status = 'archived'
+             AND purged_at IS NULL
+             AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)`,
+        )
+        .bind(options.weddingId, nowIso)
+        .all<{ id: string }>()
+    : await db
+        .prepare(
+          `SELECT id FROM weddings
+           WHERE status = 'archived'
+             AND purged_at IS NULL
+             AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)`,
+        )
+        .bind(nowIso)
+        .all<{ id: string }>();
 
   let purgedArchivedWeddings = 0;
   for (const w of expiredWeddings.results) {
-    // Purge guest PII, tokens, wishes, RSVPs, delivery jobs while preserving minimal audit trail
+    // Atomically claim & tombstone the archived wedding (guards concurrent cleanup and unarchive races)
+    const claimed = await db
+      .prepare(
+        `UPDATE weddings
+         SET purged_at = ?
+         WHERE id = ?
+           AND status = 'archived'
+           AND purged_at IS NULL
+           AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)
+         RETURNING id`,
+      )
+      .bind(nowIso, w.id, nowIso)
+      .first<{ id: string }>();
+
+    if (!claimed) {
+      continue;
+    }
+
+    // Purge all guest PII, tokens, wishes, RSVPs, delivery jobs, and scrub guest_imports history
     await db.batch([
       db.prepare("DELETE FROM delivery_jobs WHERE wedding_id = ?").bind(w.id),
       db.prepare("DELETE FROM rsvp_requests WHERE wedding_id = ?").bind(w.id),
@@ -88,7 +123,18 @@ export async function runLifecycleCleanup(db: D1Database): Promise<{
       db.prepare("DELETE FROM invitation_tokens WHERE wedding_id = ?").bind(w.id),
       db.prepare("DELETE FROM guest_import_items WHERE wedding_id = ?").bind(w.id),
       db.prepare("DELETE FROM guest_events WHERE wedding_id = ?").bind(w.id),
+      db.prepare("DELETE FROM invitations WHERE wedding_id = ?").bind(w.id),
       db.prepare("DELETE FROM guests WHERE wedding_id = ?").bind(w.id),
+      db
+        .prepare(
+          `UPDATE guest_imports
+           SET result_json = '{"purged":true}',
+               errors_json = '[]',
+               counts_json = '{"purged":true}',
+               updated_at = ?
+           WHERE wedding_id = ?`,
+        )
+        .bind(nowIso, w.id),
     ]);
     purgedArchivedWeddings++;
   }

@@ -65,7 +65,10 @@ export async function submitPublicWish(
     .first<WishRow>();
 
   if (existing) {
-    if (existing.payload_hash && existing.payload_hash !== payloadHash) {
+    const mismatch = existing.payload_hash
+      ? existing.payload_hash !== payloadHash
+      : existing.message !== sanitized;
+    if (mismatch) {
       return {
         ok: false,
         status: 409,
@@ -88,14 +91,46 @@ export async function submitPublicWish(
   const wishId = `wsh_${crypto.randomUUID()}`;
   const nowIso = new Date().toISOString();
 
+  let insertRes: D1Result;
   try {
-    await db
+    // Atomic commit-time guard: ONLY writes if token, guest, published revision, and guest event scope are STILL active at SQL execution time.
+    insertRes = await db
       .prepare(
         `INSERT INTO wishes (
           id, wedding_id, guest_id, invite_id, message, moderation_status, idempotency_key, payload_hash, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'private', ?, ?, ?)`,
+        )
+        SELECT ?, ?, ?, ?, ?, 'private', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1
+          FROM invitation_tokens t
+          JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+          JOIN weddings w ON w.id = t.wedding_id
+          JOIN guest_events ge ON ge.guest_id = g.id AND ge.wedding_id = w.id
+          WHERE t.id = ?
+            AND t.wedding_id = ?
+            AND t.guest_id = ?
+            AND t.revoked_at IS NULL
+            AND (t.expires_at IS NULL OR t.expires_at > ?)
+            AND g.active = 1
+            AND w.status = 'published'
+            AND w.published_revision_id = ?
+        )`,
       )
-      .bind(wishId, ctx.wedding.id, ctx.guest.id, ctx.invite.id, sanitized, scopedKey, payloadHash, nowIso)
+      .bind(
+        wishId,
+        ctx.wedding.id,
+        ctx.guest.id,
+        ctx.invite.id,
+        sanitized,
+        scopedKey,
+        payloadHash,
+        nowIso,
+        ctx.invite.id,
+        ctx.wedding.id,
+        ctx.guest.id,
+        nowIso,
+        ctx.revision.id,
+      )
       .run();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -105,7 +140,10 @@ export async function submitPublicWish(
         .bind(scopedKey)
         .first<WishRow>();
       if (raced) {
-        if (raced.payload_hash && raced.payload_hash !== payloadHash) {
+        const mismatch = raced.payload_hash
+          ? raced.payload_hash !== payloadHash
+          : raced.message !== sanitized;
+        if (mismatch) {
           return {
             ok: false,
             status: 409,
@@ -126,6 +164,15 @@ export async function submitPublicWish(
       }
     }
     throw err;
+  }
+
+  if ((insertRes.meta.changes ?? 0) === 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: "INVITATION_NOT_FOUND",
+      message: "Invitation is no longer active",
+    };
   }
 
   await recordAuditEvent(db, {
