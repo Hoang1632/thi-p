@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../worker";
 import { assertWeddingMembership, requireAdminAuth } from "../auth/permissions";
-import { isWeddingPurged } from "../db/queries";
+import { checkWeddingWritableState } from "../db/queries";
 import {
   csvCommitSchema,
   csvPreviewSchema,
@@ -29,8 +29,15 @@ export function createAdminGuestRoutes() {
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
     }
-    if (await isWeddingPurged(c.env.DB, weddingId)) {
-      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot accept guest imports" }, 410);
+    const state = await checkWeddingWritableState(c.env.DB, weddingId);
+    if (state === "purged" || state === "expired") {
+      return c.json(
+        {
+          error: state === "purged" ? "WEDDING_PURGED" : "WEDDING_EXPIRED",
+          message: "Purged or expired wedding cannot accept guest imports",
+        },
+        410,
+      );
     }
 
     const rawBody = await c.req.json().catch(() => null);
@@ -68,8 +75,15 @@ export function createAdminGuestRoutes() {
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
     }
-    if (await isWeddingPurged(c.env.DB, weddingId)) {
-      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot accept guest imports" }, 410);
+    const state = await checkWeddingWritableState(c.env.DB, weddingId);
+    if (state === "purged" || state === "expired") {
+      return c.json(
+        {
+          error: state === "purged" ? "WEDDING_PURGED" : "WEDDING_EXPIRED",
+          message: "Purged or expired wedding cannot accept guest imports",
+        },
+        410,
+      );
     }
 
     const rawBody = await c.req.json().catch(() => null);
@@ -120,8 +134,15 @@ export function createAdminGuestRoutes() {
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
     }
-    if (await isWeddingPurged(c.env.DB, weddingId)) {
-      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot manage invites" }, 410);
+    const state = await checkWeddingWritableState(c.env.DB, weddingId);
+    if (state === "purged" || state === "expired") {
+      return c.json(
+        {
+          error: state === "purged" ? "WEDDING_PURGED" : "WEDDING_EXPIRED",
+          message: "Purged or expired wedding cannot manage invites",
+        },
+        410,
+      );
     }
 
     const rawBody = await c.req.json().catch(() => null);

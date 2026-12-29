@@ -6,14 +6,17 @@ import {
   createWeddingEventSchema,
   createWeddingSchema,
   sanitizePlainText,
+  updateWeddingExpirySchema,
   updateWeddingSchema,
 } from "../security/validation";
 import { runAtomicBatch } from "../db/transactions";
-import { isWeddingPurged, recordAuditEvent } from "../db/queries";
+import { checkWeddingWritableState, recordAuditEvent } from "../db/queries";
 import {
   buildValidatedWeddingSnapshot,
+  computeWeddingLifecycle,
   publishWeddingRevision,
   safeParseJsonObject,
+  updateWeddingExpiry,
 } from "../domain/weddings/service";
 import type {
   MediaAssetRow,
@@ -54,6 +57,7 @@ export function createAdminWeddingRoutes() {
         templateVersion: w.template_version,
         publishedRevisionId: w.published_revision_id,
         memberRole: w.member_role,
+        ...computeWeddingLifecycle(w),
         createdAt: w.created_at,
         updatedAt: w.updated_at,
       })),
@@ -198,6 +202,7 @@ export function createAdminWeddingRoutes() {
         draftContent: safeParseJsonObject(wedding.draft_content_json),
         publishedRevisionId: wedding.published_revision_id,
         retentionDays: wedding.retention_days,
+        ...computeWeddingLifecycle(wedding),
         createdAt: wedding.created_at,
         updatedAt: wedding.updated_at,
       },
@@ -244,6 +249,16 @@ export function createAdminWeddingRoutes() {
     if (existing.purged_at !== null) {
       return c.json(
         { error: "WEDDING_PURGED", message: "Purged wedding is terminal and cannot be modified or reopened" },
+        410,
+      );
+    }
+    if (
+      existing.expires_at !== null &&
+      Date.parse(existing.expires_at) <= Date.now() &&
+      parsed.data.status !== "archived"
+    ) {
+      return c.json(
+        { error: "WEDDING_EXPIRED", message: "Expired wedding cannot be edited or reopened" },
         410,
       );
     }
@@ -318,8 +333,15 @@ export function createAdminWeddingRoutes() {
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
     }
-    if (await isWeddingPurged(c.env.DB, weddingId)) {
-      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be modified" }, 410);
+    const writableState = await checkWeddingWritableState(c.env.DB, weddingId);
+    if (writableState === "purged" || writableState === "expired") {
+      return c.json(
+        {
+          error: writableState === "purged" ? "WEDDING_PURGED" : "WEDDING_EXPIRED",
+          message: "Purged or expired wedding cannot be modified",
+        },
+        410,
+      );
     }
 
     const rawBody = await c.req.json().catch(() => null);
@@ -417,8 +439,15 @@ export function createAdminWeddingRoutes() {
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
     }
-    if (await isWeddingPurged(c.env.DB, weddingId)) {
-      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be modified" }, 410);
+    const writableState = await checkWeddingWritableState(c.env.DB, weddingId);
+    if (writableState === "purged" || writableState === "expired") {
+      return c.json(
+        {
+          error: writableState === "purged" ? "WEDDING_PURGED" : "WEDDING_EXPIRED",
+          message: "Purged or expired wedding cannot be modified",
+        },
+        410,
+      );
     }
 
     const rawBody = await c.req.json().catch(() => null);
@@ -525,6 +554,50 @@ export function createAdminWeddingRoutes() {
     return c.json({ preview: previewDto, weddingStatus: wedding.status }, 200);
   });
 
+  // Extend or adjust active wedding expiry (owner/editor only, before expiration, optimistic concurrency)
+  router.patch("/:id/expiry", async (c) => {
+    const admin = c.get("adminUser");
+    const weddingId = c.req.param("id");
+    const membership = await assertWeddingMembership(c.env.DB, admin, weddingId, [
+      "owner",
+      "editor",
+    ]);
+    if (!membership) {
+      return c.json(
+        { error: "FORBIDDEN", message: "Only wedding owner or editor can update expiry" },
+        403,
+      );
+    }
+
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = updateWeddingExpirySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: "Invalid expiry update payload",
+          details: parsed.error.flatten(),
+        },
+        400,
+      );
+    }
+
+    const result = await updateWeddingExpiry(c.env.DB, weddingId, admin.id, parsed.data);
+    if (!result.ok) {
+      return c.json({ error: result.error, message: result.message }, result.status);
+    }
+
+    return c.json(
+      {
+        weddingId: result.weddingId,
+        oldExpiresAt: result.oldExpiresAt,
+        expiresAt: result.expiresAt,
+        expiryVersion: result.expiryVersion,
+      },
+      200,
+    );
+  });
+
   // Publish immutable revision snapshot
   router.post("/:id/publish", async (c) => {
     const admin = c.get("adminUser");
@@ -536,14 +609,23 @@ export function createAdminWeddingRoutes() {
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
     }
-    if (await isWeddingPurged(c.env.DB, weddingId)) {
-      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be republished" }, 410);
+    const writableState = await checkWeddingWritableState(c.env.DB, weddingId);
+    if (writableState === "purged" || writableState === "expired") {
+      return c.json(
+        {
+          error: writableState === "purged" ? "WEDDING_PURGED" : "WEDDING_EXPIRED",
+          message: "Purged or expired wedding cannot be republished",
+        },
+        410,
+      );
     }
 
     const result = await publishWeddingRevision(c.env.DB, weddingId, admin.id);
     if (!result.ok) {
       const status = result.status ?? 400;
-      const errCode = status === 410 ? "WEDDING_PURGED" : status === 404 ? "NOT_FOUND" : "VALIDATION_ERROR";
+      const errCode =
+        result.errorCode ??
+        (status === 410 ? "WEDDING_PURGED" : status === 404 ? "NOT_FOUND" : "VALIDATION_ERROR");
       return c.json(
         {
           error: errCode,
@@ -563,6 +645,8 @@ export function createAdminWeddingRoutes() {
           templateVersion: result.revision.template_version,
           publishedAt: result.revision.published_at,
         },
+        firstPublishedAt: result.firstPublishedAt,
+        expiresAt: result.expiresAt,
       },
       200,
     );

@@ -159,10 +159,29 @@
     },
     "/api/v1/admin/weddings/{id}/publish": {
       "post": {
-        "summary": "Validate and publish an immutable revision snapshot without changing guest tokens",
+        "summary": "Validate and publish an immutable revision snapshot without changing guest tokens (sets 15-day expires_at on first publish only)",
         "security": [{ "AdminBearer": [] }],
         "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
-        "responses": { "200": { "description": "Published revision created" }, "400": { "description": "Validation failed" }, "403": { "description": "Forbidden" } }
+        "responses": {
+          "200": { "description": "Published revision created" },
+          "400": { "description": "Validation failed" },
+          "403": { "description": "Forbidden" },
+          "410": { "description": "Wedding already expired or permanently purged" }
+        }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/expiry": {
+      "patch": {
+        "summary": "Extend or adjust active wedding expiry before expiration (owner/editor only, optimistic version check, preserves valid links)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Expiry updated" },
+          "400": { "description": "Invalid date or shorten confirmation required" },
+          "403": { "description": "Forbidden (viewer or non-member)" },
+          "409": { "description": "Draft wedding, archived, or optimistic expiry_version conflict" },
+          "410": { "description": "Wedding already expired or permanently purged" }
+        }
       }
     },
     "/api/v1/admin/weddings/{id}/import/preview": {

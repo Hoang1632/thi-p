@@ -35,3 +35,32 @@ export async function isWeddingPurged(db: D1Database, weddingId: string): Promis
     .first<{ purged_at: string | null }>();
   return Boolean(row && row.purged_at !== null);
 }
+
+export type WeddingWriteGuardStatus = "ok" | "not_found" | "purged" | "expired";
+
+/**
+ * Check whether a wedding is still writable (neither purged nor past its active expires_at deadline).
+ */
+export async function checkWeddingWritableState(
+  db: D1Database,
+  weddingId: string,
+): Promise<WeddingWriteGuardStatus> {
+  const row = await db
+    .prepare(
+      `SELECT purged_at,
+              CASE
+                WHEN expires_at IS NOT NULL
+                 AND strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                THEN 1 ELSE 0
+              END AS is_expired
+       FROM weddings
+       WHERE id = ?`,
+    )
+    .bind(weddingId)
+    .first<{ purged_at: string | null; is_expired: number }>();
+
+  if (!row) return "not_found";
+  if (row.purged_at !== null) return "purged";
+  if (row.is_expired === 1) return "expired";
+  return "ok";
+}

@@ -58,7 +58,12 @@ export async function resolveActiveInvitationContext(
       .first<GuestRow>(),
     db
       .prepare(
-        "SELECT * FROM weddings WHERE id = ? AND status = 'published' AND purged_at IS NULL AND published_revision_id IS NOT NULL",
+        `SELECT * FROM weddings
+         WHERE id = ?
+           AND status = 'published'
+           AND purged_at IS NULL
+           AND published_revision_id IS NOT NULL
+           AND (expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
       )
       .bind(invite.wedding_id)
       .first<WeddingRow>(),
@@ -188,9 +193,17 @@ export async function issueOrReissueGuestToken(
   | { ok: false; status: 404 | 409 | 410; error: string; message: string }
 > {
   const weddingState = await db
-    .prepare("SELECT purged_at FROM weddings WHERE id = ?")
+    .prepare(
+      `SELECT purged_at,
+              CASE
+                WHEN expires_at IS NOT NULL
+                 AND strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                THEN 1 ELSE 0
+              END AS is_expired
+       FROM weddings WHERE id = ?`,
+    )
     .bind(weddingId)
-    .first<{ purged_at: string | null }>();
+    .first<{ purged_at: string | null; is_expired: number }>();
   if (!weddingState) {
     return { ok: false, status: 404, error: "NOT_FOUND", message: "Wedding not found" };
   }
@@ -200,6 +213,14 @@ export async function issueOrReissueGuestToken(
       status: 410,
       error: "WEDDING_PURGED",
       message: "Wedding has been permanently purged and cannot issue or rotate tokens",
+    };
+  }
+  if (weddingState.is_expired === 1) {
+    return {
+      ok: false,
+      status: 410,
+      error: "WEDDING_EXPIRED",
+      message: "Wedding has expired and cannot issue or rotate tokens",
     };
   }
 
@@ -282,7 +303,9 @@ export async function issueOrReissueGuestToken(
           WHERE EXISTS (
             SELECT 1 FROM weddings w
             JOIN guests g ON g.wedding_id = w.id AND g.id = ? AND g.active = 1
-            WHERE w.id = ? AND w.purged_at IS NULL
+            WHERE w.id = ?
+              AND w.purged_at IS NULL
+              AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           )`,
         )
         .bind(
@@ -406,7 +429,8 @@ export async function revealInviteLink(
          AND t.revoked_at IS NULL
          AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          AND g.active = 1
-         AND w.purged_at IS NULL`,
+         AND w.purged_at IS NULL
+         AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
     )
     .bind(inviteId, weddingId)
     .first<{ id: string; token_ciphertext: string | null; token_iv: string | null }>();

@@ -43,7 +43,6 @@ export async function previewShareMessages(
   messageTemplate?: string,
 ) {
   const uniqueIds = Array.from(new Set(inviteIds));
-  const nowIso = new Date().toISOString();
   const placeholders = uniqueIds.map(() => "?").join(", ");
 
   const [wedding, rowsRes] = await Promise.all([
@@ -56,13 +55,16 @@ export async function previewShareMessages(
         `SELECT t.id AS invite_id, t.token_ciphertext, t.token_iv, g.display_name, g.salutation
          FROM invitation_tokens t
          JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN weddings w ON w.id = t.wedding_id
          WHERE t.wedding_id = ?
            AND t.id IN (${placeholders})
            AND t.revoked_at IS NULL
-           AND (t.expires_at IS NULL OR t.expires_at > ?)
-           AND g.active = 1`,
+           AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+           AND g.active = 1
+           AND w.purged_at IS NULL
+           AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
       )
-      .bind(weddingId, ...uniqueIds, nowIso)
+      .bind(weddingId, ...uniqueIds)
       .all<{
         invite_id: string;
         token_ciphertext: string | null;
@@ -118,7 +120,8 @@ async function isActiveInvite(db: D1Database, weddingId: string, inviteId: strin
          AND t.revoked_at IS NULL
          AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          AND g.active = 1
-         AND w.purged_at IS NULL`,
+         AND w.purged_at IS NULL
+         AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
     )
     .bind(inviteId, weddingId)
     .first<{ id: string }>();
@@ -192,6 +195,7 @@ export async function markInviteSharedManually(
           AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
           AND g.active = 1
           AND w.purged_at IS NULL
+          AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       )`,
     )
     .bind(
@@ -365,6 +369,7 @@ export async function runMockOutboxDispatch(
             AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             AND g.active = 1
             AND w.purged_at IS NULL
+            AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         )`,
       )
       .bind(
@@ -393,7 +398,12 @@ export async function runMockOutboxDispatch(
          SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?,
              provider_receipt_id = ?, updated_at = ?
          WHERE id = ?
-           AND EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
+           AND EXISTS (
+             SELECT 1 FROM weddings
+             WHERE id = ?
+               AND purged_at IS NULL
+               AND (expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+           )`,
       )
       .bind(nextStatus, nextAttempt, nextRetryAt, lastError, receiptId, nowIso, jobId, weddingId)
       .run();

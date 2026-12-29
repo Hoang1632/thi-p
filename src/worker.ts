@@ -9,6 +9,7 @@ import { createPublicInviteRoutes } from "./routes/public-invites";
 import { createPublicRsvpRoutes } from "./routes/public-rsvp";
 import { createPublicWishRoutes } from "./routes/public-wishes";
 import { createSmokeAndContractRoutes } from "./routes/smoke";
+import { runLifecycleCleanup } from "./security/rate-limit";
 
 export type AppEnv = {
   Bindings: Env;
@@ -74,5 +75,22 @@ const app = createApp();
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     return app.fetch(request, env, ctx);
+  },
+  async scheduled(
+    controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    const work = runLifecycleCleanup(env.DB, { batchLimit: 10 }).then((summary) => {
+      console.log(
+        JSON.stringify({
+          message: "scheduled_lifecycle_cleanup_completed",
+          cron: controller.cron,
+          ...summary,
+        }),
+      );
+    });
+    ctx.waitUntil(work);
+    await work;
   },
 } satisfies ExportedHandler<Env>;

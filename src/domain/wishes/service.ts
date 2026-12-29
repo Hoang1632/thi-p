@@ -118,6 +118,7 @@ export async function submitPublicWish(
             AND g.active = 1
             AND w.status = 'published'
             AND w.purged_at IS NULL
+            AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             AND w.published_revision_id = ?
         )`,
       )

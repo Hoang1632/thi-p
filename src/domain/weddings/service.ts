@@ -194,13 +194,97 @@ export function safeParseJsonObject(raw: string | null | undefined): Record<stri
   }
 }
 
+export const DEFAULT_WEDDING_EXPIRY_HOURS = 15 * 24; // 15 days = 360 hours
+const EXPIRING_SOON_THRESHOLD_SECONDS = 3 * 24 * 3600; // 3 days
+const MAX_EXPIRY_FUTURE_MS = 5 * 365 * 24 * 3600 * 1000;
+
+export type WeddingLifecycleState =
+  | "draft"
+  | "active"
+  | "expiring_soon"
+  | "expired_pending_cleanup"
+  | "purged"
+  | "archived";
+
+export function computeWeddingLifecycle(
+  w: Pick<
+    WeddingRow,
+    "status" | "first_published_at" | "expires_at" | "expiry_version" | "purged_at"
+  >,
+  nowMs = Date.now(),
+): {
+  firstPublishedAt: string | null;
+  expiresAt: string | null;
+  expiryVersion: number;
+  purgedAt: string | null;
+  remainingSeconds: number | null;
+  lifecycleState: WeddingLifecycleState;
+} {
+  if (w.purged_at !== null) {
+    return {
+      firstPublishedAt: w.first_published_at,
+      expiresAt: w.expires_at,
+      expiryVersion: w.expiry_version,
+      purgedAt: w.purged_at,
+      remainingSeconds: 0,
+      lifecycleState: "purged",
+    };
+  }
+  if (w.status === "archived") {
+    return {
+      firstPublishedAt: w.first_published_at,
+      expiresAt: w.expires_at,
+      expiryVersion: w.expiry_version,
+      purgedAt: null,
+      remainingSeconds: 0,
+      lifecycleState: "archived",
+    };
+  }
+  if (!w.first_published_at || !w.expires_at) {
+    return {
+      firstPublishedAt: w.first_published_at,
+      expiresAt: w.expires_at,
+      expiryVersion: w.expiry_version,
+      purgedAt: null,
+      remainingSeconds: null,
+      lifecycleState: "draft",
+    };
+  }
+  const expMs = Date.parse(w.expires_at);
+  const diffSec = Math.floor((expMs - nowMs) / 1000);
+  if (diffSec <= 0) {
+    return {
+      firstPublishedAt: w.first_published_at,
+      expiresAt: w.expires_at,
+      expiryVersion: w.expiry_version,
+      purgedAt: null,
+      remainingSeconds: 0,
+      lifecycleState: "expired_pending_cleanup",
+    };
+  }
+  return {
+    firstPublishedAt: w.first_published_at,
+    expiresAt: w.expires_at,
+    expiryVersion: w.expiry_version,
+    purgedAt: null,
+    remainingSeconds: diffSec,
+    lifecycleState:
+      diffSec <= EXPIRING_SOON_THRESHOLD_SECONDS ? "expiring_soon" : "active",
+  };
+}
+
 export async function publishWeddingRevision(
   db: D1Database,
   weddingId: string,
   actorId: string,
 ): Promise<
-  | { ok: true; revision: PublicationRevisionRow }
-  | { ok: false; status?: 400 | 404 | 410; error: string; validationErrors?: string[] }
+  | {
+      ok: true;
+      revision: PublicationRevisionRow;
+      firstPublishedAt: string;
+      expiresAt: string;
+    }
+  | { ok: false; status?: 400 | 404 | 410; errorCode?: string; error: string; validationErrors?: string[] }
 > {
   const wedding = await db
     .prepare("SELECT * FROM weddings WHERE id = ?")
@@ -208,13 +292,22 @@ export async function publishWeddingRevision(
     .first<WeddingRow>();
 
   if (!wedding) {
-    return { ok: false, status: 404, error: "Wedding not found" };
+    return { ok: false, status: 404, errorCode: "NOT_FOUND", error: "Wedding not found" };
   }
   if (wedding.purged_at !== null) {
     return {
       ok: false,
       status: 410,
+      errorCode: "WEDDING_PURGED",
       error: "Wedding has been permanently purged and cannot be published",
+    };
+  }
+  if (wedding.expires_at !== null && Date.parse(wedding.expires_at) <= Date.now()) {
+    return {
+      ok: false,
+      status: 410,
+      errorCode: "WEDDING_EXPIRED",
+      error: "Wedding has already expired and cannot be republished",
     };
   }
 
@@ -222,6 +315,7 @@ export async function publishWeddingRevision(
     return {
       ok: false,
       status: 400,
+      errorCode: "VALIDATION_ERROR",
       error: "Invalid wedding timezone",
       validationErrors: [`wedding.timezone "${wedding.timezone}" is not a valid IANA timezone`],
     };
@@ -250,6 +344,7 @@ export async function publishWeddingRevision(
     return {
       ok: false,
       status: 400,
+      errorCode: "VALIDATION_ERROR",
       error: validationErrors[0]!,
       validationErrors,
     };
@@ -257,17 +352,28 @@ export async function publishWeddingRevision(
 
   const nextRevisionNumber = (latestRev?.max_rev ?? 0) + 1;
   const revId = `rev_${crypto.randomUUID()}`;
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const defaultExpiresIso = new Date(
+    nowMs + DEFAULT_WEDDING_EXPIRY_HOURS * 3600 * 1000,
+  ).toISOString();
   const validatedJson = JSON.stringify(snapshot);
 
-  // Atomic SQL commit-time guard: neither revision insert nor status update commits if wedding was purged concurrently
+  // Atomic SQL commit-time guard:
+  // - Rejects if wedding was purged or already expired concurrently.
+  // - Sets first_published_at & expires_at (+15 days / 360h) ONLY on the first publish (COALESCE preserves existing deadline on subsequent publishes).
   const batchRes = await runAtomicBatch(db, [
     db
       .prepare(
         `INSERT INTO publication_revisions
          (id, wedding_id, revision_number, template_id, template_version, validated_content_json, published_by, published_at)
          SELECT ?, ?, ?, ?, ?, ?, ?, ?
-         WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
+         WHERE EXISTS (
+           SELECT 1 FROM weddings
+           WHERE id = ?
+             AND purged_at IS NULL
+             AND (expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`,
       )
       .bind(
         revId,
@@ -283,19 +389,41 @@ export async function publishWeddingRevision(
     db
       .prepare(
         `UPDATE weddings
-         SET status = 'published', published_revision_id = ?, updated_at = ?
-         WHERE id = ? AND purged_at IS NULL`,
+         SET status = 'published',
+             published_revision_id = ?,
+             first_published_at = COALESCE(first_published_at, ?),
+             expires_at = COALESCE(expires_at, ?),
+             updated_at = ?
+         WHERE id = ?
+           AND purged_at IS NULL
+           AND (expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
       )
-      .bind(revId, nowIso, weddingId),
+      .bind(revId, nowIso, defaultExpiresIso, nowIso, weddingId),
   ]);
 
   if ((batchRes[0]?.meta.changes ?? 0) === 0 || (batchRes[1]?.meta.changes ?? 0) === 0) {
+    const latest = await db
+      .prepare("SELECT purged_at FROM weddings WHERE id = ?")
+      .bind(weddingId)
+      .first<{ purged_at: string | null }>();
+    if (!latest || latest.purged_at !== null) {
+      return {
+        ok: false,
+        status: 410,
+        errorCode: "WEDDING_PURGED",
+        error: "Wedding has been permanently purged and cannot be published",
+      };
+    }
     return {
       ok: false,
       status: 410,
-      error: "Wedding has been permanently purged and cannot be published",
+      errorCode: "WEDDING_EXPIRED",
+      error: "Wedding has expired and cannot be republished",
     };
   }
+
+  const effectiveFirstPublishedAt = wedding.first_published_at ?? nowIso;
+  const effectiveExpiresAt = wedding.expires_at ?? defaultExpiresIso;
 
   await recordAuditEvent(db, {
     actorId,
@@ -306,6 +434,7 @@ export async function publishWeddingRevision(
       revisionNumber: nextRevisionNumber,
       templateId: wedding.template_id,
       templateVersion: wedding.template_version,
+      expiresAt: effectiveExpiresAt,
     },
   });
 
@@ -321,5 +450,199 @@ export async function publishWeddingRevision(
       published_by: actorId,
       published_at: nowIso,
     },
+    firstPublishedAt: effectiveFirstPublishedAt,
+    expiresAt: effectiveExpiresAt,
+  };
+}
+
+export async function updateWeddingExpiry(
+  db: D1Database,
+  weddingId: string,
+  actorId: string,
+  input: {
+    extendDays?: number;
+    expiresAt?: string;
+    confirmShorten?: boolean;
+    expectedVersion?: number;
+  },
+): Promise<
+  | {
+      ok: true;
+      weddingId: string;
+      oldExpiresAt: string;
+      expiresAt: string;
+      expiryVersion: number;
+    }
+  | { ok: false; status: 400 | 404 | 409 | 410; error: string; message: string }
+> {
+  const wedding = await db
+    .prepare("SELECT * FROM weddings WHERE id = ?")
+    .bind(weddingId)
+    .first<WeddingRow>();
+
+  if (!wedding) {
+    return { ok: false, status: 404, error: "NOT_FOUND", message: "Wedding not found" };
+  }
+  if (wedding.purged_at !== null) {
+    return {
+      ok: false,
+      status: 410,
+      error: "WEDDING_PURGED",
+      message: "Purged wedding cannot be extended or reopened",
+    };
+  }
+  if (wedding.status === "archived") {
+    return {
+      ok: false,
+      status: 409,
+      error: "WEDDING_ARCHIVED",
+      message: "Archived wedding cannot update expiry",
+    };
+  }
+  if (!wedding.first_published_at || !wedding.expires_at) {
+    return {
+      ok: false,
+      status: 409,
+      error: "WEDDING_NOT_PUBLISHED",
+      message: "Draft wedding has no active expiry until first publish",
+    };
+  }
+
+  const nowMs = Date.now();
+  const currentExpMs = Date.parse(wedding.expires_at);
+  if (Number.isNaN(currentExpMs) || currentExpMs <= nowMs) {
+    return {
+      ok: false,
+      status: 410,
+      error: "WEDDING_EXPIRED",
+      message: "Expired wedding cannot be extended; create a new wedding order if needed",
+    };
+  }
+
+  if (input.expectedVersion !== undefined && input.expectedVersion !== wedding.expiry_version) {
+    return {
+      ok: false,
+      status: 409,
+      error: "EXPIRY_VERSION_CONFLICT",
+      message: `Expected expiry_version ${input.expectedVersion}, current is ${wedding.expiry_version}`,
+    };
+  }
+
+  let newExpMs: number;
+  if (input.extendDays !== undefined) {
+    newExpMs = currentExpMs + input.extendDays * 24 * 3600 * 1000;
+  } else if (input.expiresAt !== undefined) {
+    newExpMs = Date.parse(input.expiresAt);
+    if (Number.isNaN(newExpMs)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "VALIDATION_ERROR",
+        message: "Invalid expiresAt datetime",
+      };
+    }
+    if (newExpMs <= nowMs) {
+      return {
+        ok: false,
+        status: 400,
+        error: "VALIDATION_ERROR",
+        message: "New expiresAt must be strictly in the future",
+      };
+    }
+    if (newExpMs < currentExpMs && input.confirmShorten !== true) {
+      return {
+        ok: false,
+        status: 400,
+        error: "CONFIRM_SHORTEN_REQUIRED",
+        message: "Shortening expiresAt requires confirmShorten=true",
+      };
+    }
+  } else {
+    return {
+      ok: false,
+      status: 400,
+      error: "VALIDATION_ERROR",
+      message: "Provide extendDays or expiresAt",
+    };
+  }
+
+  if (newExpMs - nowMs > MAX_EXPIRY_FUTURE_MS) {
+    return {
+      ok: false,
+      status: 400,
+      error: "VALIDATION_ERROR",
+      message: "New expiresAt cannot exceed 5 years from now",
+    };
+  }
+
+  const newExpiresIso = new Date(newExpMs).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+  const targetVersion = input.expectedVersion ?? wedding.expiry_version;
+
+  // Atomic SQL commit guard: races cleanly with concurrent expiry, cleanup purge, or concurrent extend
+  const updateRes = await db
+    .prepare(
+      `UPDATE weddings
+       SET expires_at = ?,
+           expiry_version = expiry_version + 1,
+           updated_at = ?
+       WHERE id = ?
+         AND purged_at IS NULL
+         AND status != 'archived'
+         AND expires_at IS NOT NULL
+         AND strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         AND expiry_version = ?`,
+    )
+    .bind(newExpiresIso, nowIso, weddingId, targetVersion)
+    .run();
+
+  if ((updateRes.meta.changes ?? 0) === 0) {
+    const latest = await db
+      .prepare("SELECT status, purged_at, expires_at, expiry_version FROM weddings WHERE id = ?")
+      .bind(weddingId)
+      .first<Pick<WeddingRow, "status" | "purged_at" | "expires_at" | "expiry_version">>();
+
+    if (!latest || latest.purged_at !== null) {
+      return {
+        ok: false,
+        status: 410,
+        error: "WEDDING_PURGED",
+        message: "Wedding was purged before expiry update committed",
+      };
+    }
+    if (latest.expires_at && Date.parse(latest.expires_at) <= Date.now()) {
+      return {
+        ok: false,
+        status: 410,
+        error: "WEDDING_EXPIRED",
+        message: "Wedding expired before extension committed",
+      };
+    }
+    return {
+      ok: false,
+      status: 409,
+      error: "EXPIRY_VERSION_CONFLICT",
+      message: "Concurrent expiry update detected; please refresh and retry",
+    };
+  }
+
+  const newVersion = targetVersion + 1;
+  await recordAuditEvent(db, {
+    actorId,
+    weddingId,
+    eventType: "wedding.expiry_updated",
+    metadata: {
+      oldExpiresAt: wedding.expires_at,
+      newExpiresAt: newExpiresIso,
+      expiryVersion: newVersion,
+    },
+  });
+
+  return {
+    ok: true,
+    weddingId,
+    oldExpiresAt: wedding.expires_at,
+    expiresAt: newExpiresIso,
+    expiryVersion: newVersion,
   };
 }

@@ -194,6 +194,7 @@ const LEASE_GUARD_SQL = `EXISTS (
     AND gi.lease_generation = ?
     AND w.purged_at IS NULL
     AND w.status != 'archived'
+    AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 )`;
 
 export async function commitGuestImport(
@@ -208,11 +209,19 @@ export async function commitGuestImport(
     expiresAt?: string | null;
   },
 ): Promise<CommitGuestImportResult> {
-  // Terminal purged / archived guard BEFORE reserving or replaying any import state
+  // Terminal purged / expired / archived guard BEFORE reserving or replaying any import state
   const weddingState = await db
-    .prepare("SELECT status, purged_at FROM weddings WHERE id = ?")
+    .prepare(
+      `SELECT status, purged_at,
+              CASE
+                WHEN expires_at IS NOT NULL
+                 AND strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                THEN 1 ELSE 0
+              END AS is_expired
+       FROM weddings WHERE id = ?`,
+    )
     .bind(weddingId)
-    .first<{ status: string; purged_at: string | null }>();
+    .first<{ status: string; purged_at: string | null; is_expired: number }>();
 
   if (!weddingState || weddingState.purged_at !== null) {
     return {
@@ -220,6 +229,14 @@ export async function commitGuestImport(
       status: 410,
       error: "WEDDING_PURGED",
       message: "Wedding has been permanently purged and cannot accept guest imports or replays",
+    };
+  }
+  if (weddingState.is_expired === 1) {
+    return {
+      ok: false,
+      status: 410,
+      error: "WEDDING_EXPIRED",
+      message: "Wedding has expired and cannot accept guest imports or replays",
     };
   }
   if (weddingState.status === "archived") {
@@ -253,7 +270,13 @@ export async function commitGuestImport(
           counts_json, errors_json, result_json, idempotency_key, created_by, created_at, updated_at
         )
         SELECT ?, ?, 'in_progress', ?, 1, '{}', '[]', '{}', ?, ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL AND status != 'archived')`,
+        WHERE EXISTS (
+          SELECT 1 FROM weddings
+          WHERE id = ?
+            AND purged_at IS NULL
+            AND status != 'archived'
+            AND (expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )`,
       )
       .bind(
         importId,
@@ -474,6 +497,7 @@ export async function commitGuestImport(
                  WHERE w.id = guest_imports.wedding_id
                    AND w.purged_at IS NULL
                    AND w.status != 'archived'
+                   AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                )`,
           )
           .bind(chunkIso, importId, myLeaseGeneration),
@@ -716,6 +740,7 @@ export async function commitGuestImport(
              WHERE w.id = guest_imports.wedding_id
                AND w.purged_at IS NULL
                AND w.status != 'archived'
+               AND (w.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', w.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
            )`,
       )
       .bind(

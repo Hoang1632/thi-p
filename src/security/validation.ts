@@ -213,6 +213,21 @@ export const deliveryMarkSharedSchema = z.object({
   messagePreview: z.string().max(600).default(""),
 });
 
+export const updateWeddingExpirySchema = z
+  .object({
+    extendDays: z.number().int().min(1).max(365).optional(),
+    expiresAt: z
+      .string()
+      .datetime({ offset: true, message: "expiresAt must be an ISO-8601 datetime with explicit timezone offset" })
+      .optional(),
+    confirmShorten: z.boolean().optional(),
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .refine(
+    (d) => (d.extendDays !== undefined) !== (d.expiresAt !== undefined),
+    "Provide exactly one of extendDays or expiresAt",
+  );
+
 export const deliveryMockDispatchSchema = z.object({
   inviteId: z.string().min(1).max(64),
   idempotencyKey: z.string().min(4).max(128),

@@ -24,6 +24,9 @@ export interface WeddingRow {
   draft_content_json: string;
   published_revision_id: string | null;
   retention_days: number;
+  first_published_at: string | null;
+  expires_at: string | null;
+  expiry_version: number;
   purged_at: string | null;
   created_at: string;
   updated_at: string;
