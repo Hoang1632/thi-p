@@ -1,25 +1,31 @@
 import { Hono } from "hono";
+import type { AuthenticatedAdmin } from "./auth/session";
+import { securityAndCorsMiddleware } from "./security/headers";
+import { createAdminAuthRoutes } from "./routes/admin-auth";
+import { createAdminWeddingRoutes } from "./routes/admin-weddings";
 
 export type AppEnv = {
   Bindings: Env;
+  Variables: {
+    adminUser: AuthenticatedAdmin;
+  };
 };
 
 export function createApp() {
   const app = new Hono<AppEnv>();
 
+  app.use("*", securityAndCorsMiddleware);
+
   app.get("/health", (c) => {
-    return c.json(
-      {
-        status: "ok",
-        service: "wedding-core",
-        apiVersion: "1",
-      },
-      200,
-      {
-        "Cache-Control": "no-store",
-      },
-    );
+    return c.json({
+      status: "ok",
+      service: "wedding-core",
+      apiVersion: "1",
+    });
   });
+
+  app.route("/api/v1/admin/auth", createAdminAuthRoutes());
+  app.route("/api/v1/admin/weddings", createAdminWeddingRoutes());
 
   app.notFound((c) => {
     return c.json(
@@ -28,9 +34,6 @@ export function createApp() {
         message: "Resource not found",
       },
       404,
-      {
-        "Cache-Control": "no-store",
-      },
     );
   });
 
@@ -48,9 +51,6 @@ export function createApp() {
         message: "Internal server error",
       },
       500,
-      {
-        "Cache-Control": "no-store",
-      },
     );
   });
 
