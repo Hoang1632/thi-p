@@ -504,7 +504,14 @@ export function createAdminWeddingRoutes() {
 
     const result = await publishWeddingRevision(c.env.DB, weddingId, admin.id);
     if (!result.ok) {
-      return c.json({ error: "VALIDATION_ERROR", message: result.error }, 400);
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: result.error,
+          ...(result.validationErrors ? { details: { validationErrors: result.validationErrors } } : {}),
+        },
+        400,
+      );
     }
 
     return c.json(

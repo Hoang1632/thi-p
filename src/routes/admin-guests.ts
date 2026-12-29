@@ -79,7 +79,28 @@ export function createAdminGuestRoutes() {
     }
 
     const result = await commitGuestImport(c.env.DB, c.env, weddingId, admin.id, parsed.data);
-    return c.json(result, result.idempotentReplay ? 200 : 201);
+    if (!result.ok) {
+      return c.json(
+        {
+          error: result.error,
+          message: result.message,
+          ...(result.details ? { details: result.details } : {}),
+        },
+        result.status,
+      );
+    }
+
+    return c.json(
+      {
+        importId: result.importId,
+        idempotentReplay: result.idempotentReplay,
+        counts: result.counts,
+        errors: result.errors,
+        duplicateWarnings: result.duplicateWarnings,
+        invites: result.invites,
+      },
+      result.idempotentReplay ? 200 : 201,
+    );
   });
 
   router.post("/:id/invites", async (c) => {
@@ -117,10 +138,10 @@ export function createAdminGuestRoutes() {
         data.action,
         data.expiresAt,
       );
-      if (!issued) {
-        return c.json({ error: "NOT_FOUND", message: "Guest not found in this wedding" }, 404);
+      if (!issued.ok) {
+        return c.json({ error: issued.error, message: issued.message }, issued.status);
       }
-      return c.json({ invite: issued }, data.action === "issue" ? 201 : 200);
+      return c.json({ invite: issued.invite }, data.action === "issue" ? 201 : 200);
     }
 
     if (data.action === "revoke") {
@@ -152,6 +173,7 @@ export function createAdminGuestRoutes() {
     const page = Math.max(1, Number(c.req.query("page") ?? 1) || 1);
     const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? 50) || 50));
     const offset = (page - 1) * limit;
+    const nowIso = new Date().toISOString();
 
     const [totalRow, guestsRes] = await Promise.all([
       c.env.DB.prepare("SELECT COUNT(*) AS total FROM guests WHERE wedding_id = ? AND active = 1")
@@ -162,12 +184,14 @@ export function createAdminGuestRoutes() {
                 g.contact_phone, g.facebook_url, g.notes, g.created_at,
                 (
                   SELECT t.id FROM invitation_tokens t
-                  WHERE t.guest_id = g.id AND t.wedding_id = g.wedding_id AND t.revoked_at IS NULL
+                  WHERE t.guest_id = g.id AND t.wedding_id = g.wedding_id
+                    AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?)
                   ORDER BY t.created_at DESC LIMIT 1
                 ) AS active_invite_id,
                 (
                   SELECT t.last_opened_at FROM invitation_tokens t
-                  WHERE t.guest_id = g.id AND t.wedding_id = g.wedding_id AND t.revoked_at IS NULL
+                  WHERE t.guest_id = g.id AND t.wedding_id = g.wedding_id
+                    AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?)
                   ORDER BY t.created_at DESC LIMIT 1
                 ) AS last_opened_at
          FROM guests g
@@ -175,7 +199,7 @@ export function createAdminGuestRoutes() {
          ORDER BY g.created_at ASC
          LIMIT ? OFFSET ?`,
       )
-        .bind(weddingId, limit, offset)
+        .bind(nowIso, nowIso, weddingId, limit, offset)
         .all<{
           id: string;
           display_name: string;
@@ -209,7 +233,7 @@ export function createAdminGuestRoutes() {
     });
   });
 
-  // Paginated RSVPs + per-event summary
+  // Paginated RSVPs + per-event summary keyed stably by guest (never double-counted on token reissue)
   router.get("/:id/rsvps", async (c) => {
     const admin = c.get("adminUser");
     const weddingId = c.req.param("id");
@@ -227,11 +251,10 @@ export function createAdminGuestRoutes() {
         .bind(weddingId)
         .first<{ total: number }>(),
       c.env.DB.prepare(
-        `SELECT r.id, r.invite_id, r.event_id, e.title AS event_title,
+        `SELECT r.id, r.guest_id, r.invite_id, r.event_id, e.title AS event_title,
                 g.display_name, g.salutation, r.status, r.party_size, r.note, r.updated_at
          FROM rsvps r
-         JOIN invitation_tokens t ON t.id = r.invite_id AND t.wedding_id = r.wedding_id
-         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN guests g ON g.id = r.guest_id AND g.wedding_id = r.wedding_id
          JOIN wedding_events e ON e.id = r.event_id AND e.wedding_id = r.wedding_id
          WHERE r.wedding_id = ?
          ORDER BY r.updated_at DESC
@@ -240,7 +263,8 @@ export function createAdminGuestRoutes() {
         .bind(weddingId, limit, offset)
         .all<{
           id: string;
-          invite_id: string;
+          guest_id: string;
+          invite_id: string | null;
           event_id: string;
           event_title: string;
           display_name: string;
@@ -283,6 +307,7 @@ export function createAdminGuestRoutes() {
       })),
       rsvps: rowsRes.results.map((r) => ({
         id: r.id,
+        guestId: r.guest_id,
         inviteId: r.invite_id,
         eventId: r.event_id,
         eventTitle: r.event_title,
@@ -296,7 +321,7 @@ export function createAdminGuestRoutes() {
     });
   });
 
-  // Paginated private wishes (admin/authorized viewer only)
+  // Paginated private wishes keyed stably by guest
   router.get("/:id/wishes", async (c) => {
     const admin = c.get("adminUser");
     const weddingId = c.req.param("id");
@@ -314,11 +339,10 @@ export function createAdminGuestRoutes() {
         .bind(weddingId)
         .first<{ total: number }>(),
       c.env.DB.prepare(
-        `SELECT w.id, w.invite_id, g.display_name, g.salutation,
+        `SELECT w.id, w.guest_id, w.invite_id, g.display_name, g.salutation,
                 w.message, w.moderation_status, w.created_at
          FROM wishes w
-         JOIN invitation_tokens t ON t.id = w.invite_id AND t.wedding_id = w.wedding_id
-         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN guests g ON g.id = w.guest_id AND g.wedding_id = w.wedding_id
          WHERE w.wedding_id = ?
          ORDER BY w.created_at DESC
          LIMIT ? OFFSET ?`,
@@ -326,7 +350,8 @@ export function createAdminGuestRoutes() {
         .bind(weddingId, limit, offset)
         .all<{
           id: string;
-          invite_id: string;
+          guest_id: string;
+          invite_id: string | null;
           display_name: string;
           salutation: string;
           message: string;
@@ -341,6 +366,7 @@ export function createAdminGuestRoutes() {
       total: totalRow?.total ?? 0,
       wishes: wishesRes.results.map((w) => ({
         id: w.id,
+        guestId: w.guest_id,
         inviteId: w.invite_id,
         guestDisplayName: w.display_name,
         guestSalutation: w.salutation,
@@ -401,8 +427,7 @@ export function createAdminGuestRoutes() {
       const res = await c.env.DB.prepare(
         `SELECT g.display_name, g.salutation, e.title AS event_title, r.status, r.party_size, r.note, r.updated_at
          FROM rsvps r
-         JOIN invitation_tokens t ON t.id = r.invite_id AND t.wedding_id = r.wedding_id
-         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN guests g ON g.id = r.guest_id AND g.wedding_id = r.wedding_id
          JOIN wedding_events e ON e.id = r.event_id AND e.wedding_id = r.wedding_id
          WHERE r.wedding_id = ?
          ORDER BY r.updated_at DESC`,
@@ -435,8 +460,7 @@ export function createAdminGuestRoutes() {
       const res = await c.env.DB.prepare(
         `SELECT g.display_name, g.salutation, w.message, w.moderation_status, w.created_at
          FROM wishes w
-         JOIN invitation_tokens t ON t.id = w.invite_id AND t.wedding_id = w.wedding_id
-         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN guests g ON g.id = w.guest_id AND g.wedding_id = w.wedding_id
          WHERE w.wedding_id = ?
          ORDER BY w.created_at DESC`,
       )

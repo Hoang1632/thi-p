@@ -21,12 +21,18 @@ export interface ResolvedActiveInvite {
   guest: GuestRow;
   wedding: WeddingRow;
   revision: PublicationRevisionRow;
+  snapshot: PublishedWeddingContent;
   invitedEventIds: Set<string>;
+  allowedPublishedEvents: PublishedWeddingContent["events"];
 }
 
 /**
  * Resolve a raw opaque token into an active, published invitation context.
- * Returns null uniformly for nonexistent, revoked, expired, inactive guest, or unpublished draft weddings.
+ * Returns null uniformly when:
+ * - token does not exist, is revoked, or is expired
+ * - guest is inactive
+ * - wedding is not published
+ * - guest has 0 published events in scope (prevents returning invalid empty-events DTO or draft event access)
  */
 export async function resolveActiveInvitationContext(
   db: D1Database,
@@ -53,7 +59,9 @@ export async function resolveActiveInvitationContext(
       .bind(invite.guest_id, invite.wedding_id)
       .first<GuestRow>(),
     db
-      .prepare("SELECT * FROM weddings WHERE id = ? AND status = 'published' AND published_revision_id IS NOT NULL")
+      .prepare(
+        "SELECT * FROM weddings WHERE id = ? AND status = 'published' AND published_revision_id IS NOT NULL",
+      )
       .bind(invite.wedding_id)
       .first<WeddingRow>(),
   ]);
@@ -75,52 +83,55 @@ export async function resolveActiveInvitationContext(
 
   if (!revision) return null;
 
+  const snapshot = JSON.parse(revision.validated_content_json) as PublishedWeddingContent;
+  const invitedEventIds = new Set(guestEventsRes.results.map((r) => r.event_id));
+
+  // Strictly intersect guest_events with immutable published revision events (empty set NEVER grants all events)
+  const allowedPublishedEvents = snapshot.events.filter((e) => invitedEventIds.has(e.id));
+  if (allowedPublishedEvents.length === 0) {
+    return null;
+  }
+
   return {
     invite,
     guest,
     wedding,
     revision,
-    invitedEventIds: new Set(guestEventsRes.results.map((r) => r.event_id)),
+    snapshot,
+    invitedEventIds,
+    allowedPublishedEvents,
   };
 }
 
+/**
+ * Build Public Invitation DTO (strictly read-only — does NOT mutate last_opened_at).
+ * Reads RSVPs stably by (wedding_id, guest_id) so token rotation preserves guest responses.
+ */
 export async function buildPublicInvitationDto(
   db: D1Database,
   ctx: ResolvedActiveInvite,
 ): Promise<PublicInvitationDto> {
-  const snapshot = JSON.parse(ctx.revision.validated_content_json) as PublishedWeddingContent;
-
-  const allowedEvents =
-    ctx.invitedEventIds.size > 0
-      ? snapshot.events.filter((e) => ctx.invitedEventIds.has(e.id))
-      : snapshot.events;
+  const allowedEventIdSet = new Set(ctx.allowedPublishedEvents.map((e) => e.id));
 
   const rsvpsRes = await db
     .prepare(
       `SELECT event_id, status, party_size, updated_at
        FROM rsvps
-       WHERE invite_id = ? AND wedding_id = ?`,
+       WHERE wedding_id = ? AND guest_id = ?`,
     )
-    .bind(ctx.invite.id, ctx.wedding.id)
+    .bind(ctx.wedding.id, ctx.guest.id)
     .all<Pick<RsvpRow, "event_id" | "status" | "party_size" | "updated_at">>();
-
-  const allowedEventIdSet = new Set(allowedEvents.map((e) => e.id));
-
-  await db
-    .prepare("UPDATE invitation_tokens SET last_opened_at = ? WHERE id = ?")
-    .bind(new Date().toISOString(), ctx.invite.id)
-    .run();
 
   return {
     apiVersion: "1",
     wedding: {
-      title: snapshot.title,
-      template: snapshot.template,
-      theme: snapshot.theme,
-      couple: snapshot.couple,
-      ...(snapshot.story ? { story: snapshot.story } : {}),
-      events: allowedEvents,
-      images: snapshot.images,
+      title: ctx.snapshot.title,
+      template: ctx.snapshot.template,
+      theme: ctx.snapshot.theme,
+      couple: ctx.snapshot.couple,
+      ...(ctx.snapshot.story ? { story: ctx.snapshot.story } : {}),
+      events: ctx.allowedPublishedEvents,
+      images: ctx.snapshot.images,
     },
     guest: {
       displayName: ctx.guest.display_name,
@@ -138,9 +149,32 @@ export async function buildPublicInvitationDto(
     capabilities: {
       rsvp: true,
       wishes: true,
-      publicGuestbook: Boolean(snapshot.publicGuestbook),
+      publicGuestbook: Boolean(ctx.snapshot.publicGuestbook),
     },
   };
+}
+
+/**
+ * Explicit user-triggered open tracking (separated from resolve to prevent prefetch/crawler inflation).
+ */
+export async function recordExplicitInvitationOpen(
+  db: D1Database,
+  rawToken: string,
+): Promise<{ ok: true; openedAt: string } | { ok: false }> {
+  const ctx = await resolveActiveInvitationContext(db, rawToken);
+  if (!ctx) return { ok: false };
+
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE invitation_tokens
+       SET last_opened_at = ?
+       WHERE id = ? AND wedding_id = ? AND revoked_at IS NULL`,
+    )
+    .bind(nowIso, ctx.invite.id, ctx.wedding.id)
+    .run();
+
+  return { ok: true, openedAt: nowIso };
 }
 
 export async function issueOrReissueGuestToken(
@@ -151,61 +185,133 @@ export async function issueOrReissueGuestToken(
   actorId: string,
   mode: "issue" | "reissue",
   expiresAt?: string | null,
-): Promise<{ inviteId: string; inviteUrl: string; expiresAt: string | null } | null> {
+): Promise<
+  | { ok: true; invite: { inviteId: string; inviteUrl: string; expiresAt: string | null } }
+  | { ok: false; status: 404 | 409; error: string; message: string }
+> {
   const guest = await db
     .prepare("SELECT id FROM guests WHERE id = ? AND wedding_id = ? AND active = 1")
     .bind(guestId, weddingId)
     .first<{ id: string }>();
 
-  if (!guest) return null;
+  if (!guest) {
+    return { ok: false, status: 404, error: "NOT_FOUND", message: "Guest not found in this wedding" };
+  }
 
-  const rawToken = generateOpaqueToken(24);
-  const tokenHash = await sha256Hex(rawToken);
-  const encrypted = await encryptToken(rawToken, env.TOKEN_ENCRYPTION_KEY);
-  const inviteId = `inv_${crypto.randomUUID()}`;
   const nowIso = new Date().toISOString();
 
-  const statements: D1PreparedStatement[] = [];
-  if (mode === "reissue") {
+  if (mode === "issue") {
+    const existingActive = await db
+      .prepare(
+        `SELECT id, expires_at FROM invitation_tokens
+         WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(weddingId, guestId)
+      .first<{ id: string; expires_at: string | null }>();
+
+    if (existingActive) {
+      // If active and not expired, require explicit 'reissue' instead of creating duplicate active token
+      if (!existingActive.expires_at || existingActive.expires_at > nowIso) {
+        return {
+          ok: false,
+          status: 409,
+          error: "ACTIVE_INVITE_EXISTS",
+          message: "Guest already has an active invitation token; use action='reissue' to rotate",
+        };
+      }
+      // Expired unrevoked token: revoke it first cleanly before issuing replacement
+      await db
+        .prepare("UPDATE invitation_tokens SET revoked_at = ? WHERE id = ? AND wedding_id = ?")
+        .bind(nowIso, existingActive.id, weddingId)
+        .run();
+    }
+  }
+
+  // Up to 2 attempts for concurrent reissue rotation safely guarded by partial unique index
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rawToken = generateOpaqueToken(24);
+    const tokenHash = await sha256Hex(rawToken);
+    const encrypted = await encryptToken(rawToken, env.TOKEN_ENCRYPTION_KEY);
+    const inviteId = `inv_${crypto.randomUUID()}`;
+    const attemptNow = new Date().toISOString();
+
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO invitations (id, wedding_id, guest_id, created_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .bind(`invid_${guestId}`, weddingId, guestId, attemptNow),
+    ];
+
+    if (mode === "reissue") {
+      statements.push(
+        db
+          .prepare(
+            "UPDATE invitation_tokens SET revoked_at = ? WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL",
+          )
+          .bind(attemptNow, weddingId, guestId),
+      );
+    }
+
     statements.push(
       db
         .prepare(
-          "UPDATE invitation_tokens SET revoked_at = ? WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL",
+          `INSERT INTO invitation_tokens (
+            id, wedding_id, guest_id, token_hash, token_ciphertext, token_iv, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(nowIso, weddingId, guestId),
+        .bind(
+          inviteId,
+          weddingId,
+          guestId,
+          tokenHash,
+          encrypted.ciphertext,
+          encrypted.iv,
+          expiresAt ?? null,
+        ),
     );
-  }
-  statements.push(
-    db
-      .prepare(
-        `INSERT INTO invitation_tokens (
-          id, wedding_id, guest_id, token_hash, token_ciphertext, token_iv, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        inviteId,
+
+    try {
+      await runAtomicBatch(db, statements);
+
+      await recordAuditEvent(db, {
+        actorId,
         weddingId,
-        guestId,
-        tokenHash,
-        encrypted.ciphertext,
-        encrypted.iv,
-        expiresAt ?? null,
-      ),
-  );
+        eventType: mode === "reissue" ? "invite.reissued" : "invite.issued",
+        metadata: { inviteId, guestId },
+      });
 
-  await runAtomicBatch(db, statements);
-
-  await recordAuditEvent(db, {
-    actorId,
-    weddingId,
-    eventType: mode === "reissue" ? "invite.reissued" : "invite.issued",
-    metadata: { inviteId, guestId },
-  });
+      return {
+        ok: true,
+        invite: {
+          inviteId,
+          inviteUrl: buildInviteUrl(env.PUBLIC_INVITE_ORIGIN, rawToken),
+          expiresAt: expiresAt ?? null,
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("UNIQUE") && mode === "reissue" && attempt === 0) {
+        continue;
+      }
+      if (msg.includes("UNIQUE") && mode === "issue") {
+        return {
+          ok: false,
+          status: 409,
+          error: "ACTIVE_INVITE_EXISTS",
+          message: "Concurrent active invite already exists for this guest",
+        };
+      }
+      throw err;
+    }
+  }
 
   return {
-    inviteId,
-    inviteUrl: buildInviteUrl(env.PUBLIC_INVITE_ORIGIN, rawToken),
-    expiresAt: expiresAt ?? null,
+    ok: false,
+    status: 409,
+    error: "CONCURRENT_ROTATION_CONFLICT",
+    message: "Concurrent token rotation conflict; please retry",
   };
 }
 
@@ -237,6 +343,9 @@ export async function revokeInviteToken(
   return true;
 }
 
+/**
+ * Reveal copyable link ONLY for an active, non-revoked, non-expired invite belonging to an active guest.
+ */
 export async function revealInviteLink(
   db: D1Database,
   env: Env,
@@ -244,13 +353,19 @@ export async function revealInviteLink(
   inviteId: string,
   actorId: string,
 ): Promise<{ inviteId: string; inviteUrl: string } | null> {
+  const nowIso = new Date().toISOString();
   const row = await db
     .prepare(
-      `SELECT id, token_ciphertext, token_iv
-       FROM invitation_tokens
-       WHERE id = ? AND wedding_id = ? AND revoked_at IS NULL`,
+      `SELECT t.id, t.token_ciphertext, t.token_iv
+       FROM invitation_tokens t
+       JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+       WHERE t.id = ?
+         AND t.wedding_id = ?
+         AND t.revoked_at IS NULL
+         AND (t.expires_at IS NULL OR t.expires_at > ?)
+         AND g.active = 1`,
     )
-    .bind(inviteId, weddingId)
+    .bind(inviteId, weddingId, nowIso)
     .first<{ id: string; token_ciphertext: string | null; token_iv: string | null }>();
 
   if (!row || !row.token_ciphertext || !row.token_iv) {

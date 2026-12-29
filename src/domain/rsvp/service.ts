@@ -1,7 +1,9 @@
 import { resolveActiveInvitationContext } from "../invitations/service";
 import { recordAuditEvent } from "../../db/queries";
+import { runAtomicBatch } from "../../db/transactions";
+import { sha256Hex } from "../../security/tokens";
 import { sanitizePlainText } from "../../security/validation";
-import type { RsvpRow } from "../../db/types";
+import type { RsvpRequestRow, RsvpRow } from "../../db/types";
 
 export interface SubmitRsvpInput {
   token: string;
@@ -25,7 +27,7 @@ export type SubmitRsvpResult =
         updatedAt: string;
       };
     }
-  | { ok: false; status: 400 | 404; error: string; message: string };
+  | { ok: false; status: 400 | 404 | 409; error: string; message: string };
 
 export async function submitPublicRsvp(
   db: D1Database,
@@ -41,27 +43,14 @@ export async function submitPublicRsvp(
     };
   }
 
-  // Verify event belongs to the same wedding AND guest is invited to it
-  const eventExists = await db
-    .prepare("SELECT id FROM wedding_events WHERE id = ? AND wedding_id = ?")
-    .bind(input.eventId, ctx.wedding.id)
-    .first<{ id: string }>();
-
-  if (!eventExists) {
+  // Strictly verify event exists in the IMMUTABLE PUBLISHED REVISION and is in this guest's invited scope
+  const publishedEvent = ctx.allowedPublishedEvents.find((e) => e.id === input.eventId);
+  if (!publishedEvent) {
     return {
       ok: false,
       status: 404,
       error: "EVENT_NOT_FOUND",
-      message: "Event not accessible for this invitation",
-    };
-  }
-
-  if (ctx.invitedEventIds.size > 0 && !ctx.invitedEventIds.has(input.eventId)) {
-    return {
-      ok: false,
-      status: 404,
-      error: "EVENT_NOT_FOUND",
-      message: "Event not accessible for this invitation",
+      message: "Event not accessible in published invitation",
     };
   }
 
@@ -83,58 +72,163 @@ export async function submitPublicRsvp(
     };
   }
 
-  const existing = await db
-    .prepare("SELECT * FROM rsvps WHERE invite_id = ? AND event_id = ? AND wedding_id = ?")
-    .bind(ctx.invite.id, input.eventId, ctx.wedding.id)
-    .first<RsvpRow>();
+  const cleanNote = input.note ? sanitizePlainText(input.note) : null;
+  const payloadHash = await sha256Hex(
+    JSON.stringify({
+      eventId: input.eventId,
+      status: input.status,
+      partySize: effectivePartySize,
+      note: cleanNote,
+    }),
+  );
 
-  if (existing && existing.last_request_id === input.requestId) {
+  // Check full request idempotency history first so stale retries NEVER overwrite newer RSVPs
+  const priorRequest = await db
+    .prepare(
+      `SELECT * FROM rsvp_requests
+       WHERE wedding_id = ? AND guest_id = ? AND event_id = ? AND request_id = ?`,
+    )
+    .bind(ctx.wedding.id, ctx.guest.id, input.eventId, input.requestId)
+    .first<RsvpRequestRow>();
+
+  if (priorRequest) {
+    if (priorRequest.payload_hash !== payloadHash) {
+      return {
+        ok: false,
+        status: 409,
+        error: "IDEMPOTENCY_CONFLICT",
+        message: "requestId was already used with a different RSVP payload",
+      };
+    }
+    const storedRsvp = JSON.parse(priorRequest.response_json) as {
+      id: string;
+      eventId: string;
+      status: RsvpRow["status"];
+      partySize: number;
+      partySizeLimit: number;
+      updatedAt: string;
+    };
     return {
       ok: true,
       idempotentReplay: true,
-      rsvp: {
-        id: existing.id,
-        eventId: existing.event_id,
-        status: existing.status,
-        partySize: existing.party_size,
-        partySizeLimit: ctx.guest.party_size_limit,
-        updatedAt: existing.updated_at,
-      },
+      rsvp: storedRsvp,
     };
   }
 
+  // Re-verify token is still active at write time
   const nowIso = new Date().toISOString();
-  const cleanNote = input.note ? sanitizePlainText(input.note) : null;
-  const rsvpId = existing?.id ?? `rsv_${crypto.randomUUID()}`;
-
-  await db
+  const stillActive = await db
     .prepare(
-      `INSERT INTO rsvps (id, invite_id, wedding_id, event_id, status, party_size, note, last_request_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(invite_id, event_id) DO UPDATE SET
-         status = excluded.status,
-         party_size = excluded.party_size,
-         note = excluded.note,
-         last_request_id = excluded.last_request_id,
-         updated_at = excluded.updated_at`,
+      `SELECT id FROM invitation_tokens
+       WHERE id = ? AND wedding_id = ? AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > ?)`,
     )
-    .bind(
-      rsvpId,
-      ctx.invite.id,
-      ctx.wedding.id,
-      input.eventId,
-      input.status,
-      effectivePartySize,
-      cleanNote,
-      input.requestId,
-      nowIso,
-    )
-    .run();
+    .bind(ctx.invite.id, ctx.wedding.id, nowIso)
+    .first<{ id: string }>();
+
+  if (!stillActive) {
+    return {
+      ok: false,
+      status: 404,
+      error: "INVITATION_NOT_FOUND",
+      message: "Invitation is no longer active",
+    };
+  }
+
+  const existingRsvp = await db
+    .prepare("SELECT id FROM rsvps WHERE wedding_id = ? AND guest_id = ? AND event_id = ?")
+    .bind(ctx.wedding.id, ctx.guest.id, input.eventId)
+    .first<{ id: string }>();
+
+  const rsvpId = existingRsvp?.id ?? `rsv_${crypto.randomUUID()}`;
+  const responseDto = {
+    id: rsvpId,
+    eventId: input.eventId,
+    status: input.status,
+    partySize: effectivePartySize,
+    partySizeLimit: ctx.guest.party_size_limit,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await runAtomicBatch(db, [
+      db
+        .prepare(
+          `INSERT INTO rsvp_requests (
+            id, wedding_id, guest_id, event_id, request_id, payload_hash, response_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          `rreq_${crypto.randomUUID()}`,
+          ctx.wedding.id,
+          ctx.guest.id,
+          input.eventId,
+          input.requestId,
+          payloadHash,
+          JSON.stringify(responseDto),
+          nowIso,
+        ),
+      db
+        .prepare(
+          `INSERT INTO rsvps (
+            id, wedding_id, guest_id, invite_id, event_id, status, party_size, note, last_request_id, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(wedding_id, guest_id, event_id) DO UPDATE SET
+            invite_id = excluded.invite_id,
+            status = excluded.status,
+            party_size = excluded.party_size,
+            note = excluded.note,
+            last_request_id = excluded.last_request_id,
+            updated_at = excluded.updated_at`,
+        )
+        .bind(
+          rsvpId,
+          ctx.wedding.id,
+          ctx.guest.id,
+          ctx.invite.id,
+          input.eventId,
+          input.status,
+          effectivePartySize,
+          cleanNote,
+          input.requestId,
+          nowIso,
+        ),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("UNIQUE")) {
+      // Concurrent duplicate request_id won the race; replay or return 409
+      const raced = await db
+        .prepare(
+          `SELECT * FROM rsvp_requests
+           WHERE wedding_id = ? AND guest_id = ? AND event_id = ? AND request_id = ?`,
+        )
+        .bind(ctx.wedding.id, ctx.guest.id, input.eventId, input.requestId)
+        .first<RsvpRequestRow>();
+      if (raced) {
+        if (raced.payload_hash !== payloadHash) {
+          return {
+            ok: false,
+            status: 409,
+            error: "IDEMPOTENCY_CONFLICT",
+            message: "requestId was already used with a different RSVP payload",
+          };
+        }
+        return {
+          ok: true,
+          idempotentReplay: true,
+          rsvp: JSON.parse(raced.response_json),
+        };
+      }
+    }
+    throw err;
+  }
 
   await recordAuditEvent(db, {
     weddingId: ctx.wedding.id,
     eventType: "rsvp.submitted",
     metadata: {
+      guestId: ctx.guest.id,
       inviteId: ctx.invite.id,
       eventId: input.eventId,
       status: input.status,
@@ -145,13 +239,6 @@ export async function submitPublicRsvp(
   return {
     ok: true,
     idempotentReplay: false,
-    rsvp: {
-      id: rsvpId,
-      eventId: input.eventId,
-      status: input.status,
-      partySize: effectivePartySize,
-      partySizeLimit: ctx.guest.party_size_limit,
-      updatedAt: nowIso,
-    },
+    rsvp: responseDto,
   };
 }

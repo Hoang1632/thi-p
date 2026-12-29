@@ -78,6 +78,20 @@
         }
       }
     },
+    "/api/v1/admin/auth/users": {
+      "post": {
+        "summary": "Create additional studio users (requires authenticated studio_admin once bootstrap is locked)",
+        "security": [{ "AdminBearer": [] }],
+        "responses": { "201": { "description": "User created" }, "403": { "description": "Forbidden" }, "409": { "description": "Email conflict" } }
+      }
+    },
+    "/api/v1/admin/auth/cleanup": {
+      "post": {
+        "summary": "Purge expired rate-limit buckets, expired/revoked sessions, and archived weddings past retention_days",
+        "security": [{ "AdminBearer": [] }],
+        "responses": { "200": { "description": "Cleanup counts" }, "403": { "description": "Forbidden" } }
+      }
+    },
     "/api/v1/admin/auth/login": {
       "post": {
         "summary": "Authenticate studio user and issue session bearer token",
@@ -236,7 +250,7 @@
     },
     "/api/v1/public/invitation/resolve": {
       "post": {
-        "summary": "Resolve published invitation DTO by opaque token in request body (Cache-Control: no-store)",
+        "summary": "Read-only resolve of published invitation DTO by opaque token in request body (Cache-Control: no-store)",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublicInvitationResolveRequest" } } }
@@ -244,7 +258,22 @@
         "responses": {
           "200": { "description": "Public Invitation DTO conforming to invitation.schema.json" },
           "400": { "description": "Malformed request" },
-          "404": { "description": "Token not found, revoked, expired, or wedding unpublished" },
+          "404": { "description": "Token not found, revoked, expired, unpublished, or 0 published events" },
+          "405": { "description": "GET/HEAD not allowed (prevents crawler/prefetch token leaks)" },
+          "429": { "description": "Rate limit exceeded" }
+        }
+      }
+    },
+    "/api/v1/public/invitation/open": {
+      "post": {
+        "summary": "Explicit user-triggered open event (records last_opened_at separately from resolve/prefetch)",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublicInvitationResolveRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Open event recorded" },
+          "404": { "description": "Invitation not active" },
           "429": { "description": "Rate limit exceeded" }
         }
       }

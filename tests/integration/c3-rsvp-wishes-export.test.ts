@@ -134,6 +134,7 @@ describe("Gate C3 — RSVP, Private Wishes (XSS + Idempotency), Tenant Isolation
         eventId: wedA.eventId,
         status: "attending",
         partySize: 2,
+        note: "Đi cùng <b>vợ</b>",
         requestId: "req-rsvp-ok-001",
       }),
     });

@@ -1,12 +1,18 @@
 import type {
   MediaAssetRow,
   PublicationRevisionRow,
+  PublicInvitationDto,
   WeddingEventRow,
   WeddingRow,
 } from "../../db/types";
 import { recordAuditEvent } from "../../db/queries";
 import { runAtomicBatch } from "../../db/transactions";
-import { sanitizePlainText } from "../../security/validation";
+import { isSafeAssetUrl, isSafeHttpUrl, sanitizePlainText } from "../../security/validation";
+import {
+  isValidIanaTimezone,
+  isValidLocalDatetime,
+  validatePublicInvitationDtoContract,
+} from "../../security/contract-validator";
 
 export interface PublishedWeddingContent {
   title: string;
@@ -54,10 +60,10 @@ export function buildValidatedWeddingSnapshot(
     bride: sanitizePlainText(wedding.bride_name),
     groom: sanitizePlainText(wedding.groom_name),
   };
-  if (typeof draft.brideParents === "string" && draft.brideParents.trim()) {
+  if (typeof draft.brideParents === "string" && sanitizePlainText(draft.brideParents)) {
     couple.brideParents = sanitizePlainText(draft.brideParents);
   }
-  if (typeof draft.groomParents === "string" && draft.groomParents.trim()) {
+  if (typeof draft.groomParents === "string" && sanitizePlainText(draft.groomParents)) {
     couple.groomParents = sanitizePlainText(draft.groomParents);
   }
 
@@ -78,9 +84,13 @@ export function buildValidatedWeddingSnapshot(
         timezone: evt.timezone,
         venue: sanitizePlainText(evt.venue),
       };
-      if (evt.address) dto.address = sanitizePlainText(evt.address);
+      const cleanAddress = sanitizePlainText(evt.address);
+      if (cleanAddress) dto.address = cleanAddress;
       if (evt.maps_url) dto.mapsUrl = evt.maps_url;
-      if (evt.lunar_date_display) dto.lunarDateDisplay = sanitizePlainText(evt.lunar_date_display);
+      if (evt.lunar_date_display) {
+        const cleanLunar = sanitizePlainText(evt.lunar_date_display);
+        if (cleanLunar) dto.lunarDateDisplay = cleanLunar;
+      }
       return dto;
     }),
     images: media
@@ -97,11 +107,79 @@ export function buildValidatedWeddingSnapshot(
     publicGuestbook: Boolean(draft.publicGuestbook === true),
   };
 
-  if (typeof draft.story === "string" && draft.story.trim()) {
+  if (typeof draft.story === "string" && sanitizePlainText(draft.story)) {
     snapshot.story = sanitizePlainText(draft.story);
   }
 
   return snapshot;
+}
+
+export function validatePublishSnapshot(snapshot: PublishedWeddingContent): string[] {
+  const errors: string[] = [];
+
+  if (!snapshot.title) errors.push("wedding.title cannot be empty after sanitization");
+  if (!snapshot.couple.bride) errors.push("wedding.couple.bride cannot be empty after sanitization");
+  if (!snapshot.couple.groom) errors.push("wedding.couple.groom cannot be empty after sanitization");
+
+  if (snapshot.events.length < 1) {
+    errors.push("Wedding must have at least 1 event before publishing");
+  }
+  if (snapshot.events.length > 10) {
+    errors.push(`Wedding has ${snapshot.events.length} events; maximum allowed is 10`);
+  }
+  if (snapshot.images.length > 30) {
+    errors.push(`Wedding has ${snapshot.images.length} public images; maximum allowed is 30`);
+  }
+
+  for (let i = 0; i < snapshot.events.length; i++) {
+    const evt = snapshot.events[i]!;
+    if (!evt.title) errors.push(`events[${i}].title cannot be empty after sanitization`);
+    if (!evt.venue) errors.push(`events[${i}].venue cannot be empty after sanitization`);
+    if (!isValidLocalDatetime(evt.localDatetime)) {
+      errors.push(`events[${i}].localDatetime "${evt.localDatetime}" is not a valid calendar datetime`);
+    }
+    if (!isValidIanaTimezone(evt.timezone)) {
+      errors.push(`events[${i}].timezone "${evt.timezone}" is not a valid IANA timezone`);
+    }
+    if (evt.mapsUrl && !isSafeHttpUrl(evt.mapsUrl)) {
+      errors.push(`events[${i}].mapsUrl must be a safe http(s) URL`);
+    }
+  }
+
+  for (let i = 0; i < snapshot.images.length; i++) {
+    const img = snapshot.images[i]!;
+    if (!isSafeAssetUrl(img.url)) {
+      errors.push(`images[${i}].url is not a safe relative or http(s) asset URL`);
+    }
+  }
+
+  // Validate full candidate DTO directly against invitation.schema.json
+  const candidateDto: PublicInvitationDto = {
+    apiVersion: "1",
+    wedding: {
+      title: snapshot.title,
+      template: snapshot.template,
+      theme: snapshot.theme,
+      couple: snapshot.couple,
+      ...(snapshot.story ? { story: snapshot.story } : {}),
+      events: snapshot.events,
+      images: snapshot.images,
+    },
+    guest: {
+      displayName: "Contract Validation Guest",
+      salutation: "Thân mời",
+      partySizeLimit: 2,
+      rsvps: [],
+    },
+    capabilities: {
+      rsvp: true,
+      wishes: true,
+      publicGuestbook: snapshot.publicGuestbook,
+    },
+  };
+
+  errors.push(...validatePublicInvitationDtoContract(candidateDto));
+  return errors;
 }
 
 export function safeParseJsonObject(raw: string | null | undefined): Record<string, unknown> {
@@ -120,7 +198,10 @@ export async function publishWeddingRevision(
   db: D1Database,
   weddingId: string,
   actorId: string,
-): Promise<{ ok: true; revision: PublicationRevisionRow } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; revision: PublicationRevisionRow }
+  | { ok: false; error: string; validationErrors?: string[] }
+> {
   const wedding = await db
     .prepare("SELECT * FROM weddings WHERE id = ?")
     .bind(weddingId)
@@ -128,6 +209,14 @@ export async function publishWeddingRevision(
 
   if (!wedding) {
     return { ok: false, error: "Wedding not found" };
+  }
+
+  if (!isValidIanaTimezone(wedding.timezone)) {
+    return {
+      ok: false,
+      error: "Invalid wedding timezone",
+      validationErrors: [`wedding.timezone "${wedding.timezone}" is not a valid IANA timezone`],
+    };
   }
 
   const [eventsRes, mediaRes, latestRev] = await Promise.all([
@@ -147,11 +236,16 @@ export async function publishWeddingRevision(
       .first<{ max_rev: number | null }>(),
   ]);
 
-  if (eventsRes.results.length === 0) {
-    return { ok: false, error: "Wedding must have at least one event before publishing" };
+  const snapshot = buildValidatedWeddingSnapshot(wedding, eventsRes.results, mediaRes.results);
+  const validationErrors = validatePublishSnapshot(snapshot);
+  if (validationErrors.length > 0) {
+    return {
+      ok: false,
+      error: validationErrors[0]!,
+      validationErrors,
+    };
   }
 
-  const snapshot = buildValidatedWeddingSnapshot(wedding, eventsRes.results, mediaRes.results);
   const nextRevisionNumber = (latestRev?.max_rev ?? 0) + 1;
   const revId = `rev_${crypto.randomUUID()}`;
   const nowIso = new Date().toISOString();

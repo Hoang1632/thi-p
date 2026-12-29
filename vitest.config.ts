@@ -20,6 +20,7 @@ export default defineConfig(async () => {
             CORS_ALLOWED_ORIGINS: "http://127.0.0.1:8787,https://wedding-templates.example.workers.dev",
             REAL_DELIVERY_ENABLED: "false",
             RATE_LIMIT_PUBLIC_PER_MINUTE: "60",
+            BOOTSTRAP_ALLOW_MULTIPLE: "true",
           },
         },
       }),

@@ -10,6 +10,7 @@ import {
   timingSafeEqualStrings,
   verifyPassword,
 } from "../security/tokens";
+import { checkRateLimit, runLifecycleCleanup } from "../security/rate-limit";
 import { createAdminSession, revokeAdminSession } from "../auth/session";
 import { requireAdminAuth } from "../auth/permissions";
 import { recordAuditEvent } from "../db/queries";
@@ -19,6 +20,29 @@ export function createAdminAuthRoutes() {
   const router = new Hono<AppEnv>();
 
   router.post("/bootstrap", async (c) => {
+    const clientIp = c.req.header("CF-Connecting-IP") ?? c.req.header("X-Forwarded-For") ?? "local";
+    const rate = await checkRateLimit(c.env.DB, `auth:bootstrap:${clientIp}`, 30, 60_000);
+    if (!rate.allowed) {
+      return c.json({ error: "RATE_LIMITED", message: "Too many bootstrap attempts" }, 429);
+    }
+
+    // Auto-lock bootstrap once at least one studio_admin exists unless explicitly allowed in test/dev
+    const allowMultiple = String(c.env.BOOTSTRAP_ALLOW_MULTIPLE) === "true";
+    if (!allowMultiple) {
+      const existingAdmin = await c.env.DB.prepare(
+        "SELECT id FROM studio_users WHERE role = 'studio_admin' LIMIT 1",
+      ).first<{ id: string }>();
+      if (existingAdmin) {
+        return c.json(
+          {
+            error: "BOOTSTRAP_DISABLED",
+            message: "Initial studio admin already exists; bootstrap endpoint is locked",
+          },
+          403,
+        );
+      }
+    }
+
     const providedKey = c.req.header("X-Bootstrap-Key") ?? "";
     const expectedKey = c.env.BOOTSTRAP_ADMIN_KEY ?? "";
     if (!expectedKey || !(await timingSafeEqualStrings(providedKey, expectedKey))) {
@@ -83,7 +107,74 @@ export function createAdminAuthRoutes() {
     );
   });
 
+  // Authenticated studio_admin endpoint for provisioning additional users after bootstrap is locked
+  router.post("/users", requireAdminAuth, async (c) => {
+    const admin = c.get("adminUser");
+    if (admin.role !== "studio_admin") {
+      return c.json({ error: "FORBIDDEN", message: "Only studio_admin can create users" }, 403);
+    }
+
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = bootstrapAdminSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: "Invalid user payload",
+          details: parsed.error.flatten(),
+        },
+        400,
+      );
+    }
+
+    const email = parsed.data.email.toLowerCase().trim();
+    const existing = await c.env.DB.prepare("SELECT id FROM studio_users WHERE email = ?")
+      .bind(email)
+      .first<{ id: string }>();
+    if (existing) {
+      return c.json({ error: "CONFLICT", message: "User email already exists" }, 409);
+    }
+
+    const userId = `usr_${crypto.randomUUID()}`;
+    const passwordHash = await hashPassword(parsed.data.password);
+    const displayName = sanitizePlainText(parsed.data.displayName);
+
+    await c.env.DB.prepare(
+      `INSERT INTO studio_users (id, identity_provider_id, email, display_name, role, password_hash, active)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`,
+    )
+      .bind(userId, `local:${email}`, email, displayName, parsed.data.role, passwordHash)
+      .run();
+
+    await recordAuditEvent(c.env.DB, {
+      actorId: admin.id,
+      eventType: "auth.user_created",
+      metadata: { targetUserId: userId, role: parsed.data.role },
+    });
+
+    return c.json(
+      {
+        user: {
+          id: userId,
+          email,
+          displayName,
+          role: parsed.data.role,
+        },
+      },
+      201,
+    );
+  });
+
   router.post("/login", async (c) => {
+    const clientIp = c.req.header("CF-Connecting-IP") ?? c.req.header("X-Forwarded-For") ?? "local";
+    const rate = await checkRateLimit(c.env.DB, `auth:login:${clientIp}`, 30, 60_000);
+    if (!rate.allowed) {
+      return c.json(
+        { error: "RATE_LIMITED", message: "Too many login attempts, please try again shortly" },
+        429,
+      );
+    }
+
     const rawBody = await c.req.json().catch(() => null);
     const parsed = loginSchema.safeParse(rawBody);
     if (!parsed.success) {
@@ -162,6 +253,21 @@ export function createAdminAuthRoutes() {
       },
       200,
     );
+  });
+
+  // Retention & TTL cleanup endpoint (studio_admin only)
+  router.post("/cleanup", requireAdminAuth, async (c) => {
+    const admin = c.get("adminUser");
+    if (admin.role !== "studio_admin") {
+      return c.json({ error: "FORBIDDEN", message: "Only studio_admin can run cleanup" }, 403);
+    }
+    const result = await runLifecycleCleanup(c.env.DB);
+    await recordAuditEvent(c.env.DB, {
+      actorId: admin.id,
+      eventType: "maintenance.cleanup_executed",
+      metadata: result,
+    });
+    return c.json({ ok: true, ...result }, 200);
   });
 
   return router;

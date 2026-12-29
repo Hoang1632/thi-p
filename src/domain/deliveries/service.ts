@@ -1,6 +1,6 @@
 import type { DeliveryJobRow, WeddingRow } from "../../db/types";
 import { buildInviteUrl, recordAuditEvent } from "../../db/queries";
-import { decryptToken } from "../../security/tokens";
+import { decryptToken, sha256Hex } from "../../security/tokens";
 import { sanitizePlainText } from "../../security/validation";
 import { buildSharePreview } from "../../delivery/share";
 import { mockOutboxAdapter } from "../../delivery/mock";
@@ -10,6 +10,14 @@ import type { DeliveryAdapter } from "../../delivery/interface";
 
 export function isRealDeliveryEnabled(env: Env): boolean {
   return String(env.REAL_DELIVERY_ENABLED) === "true";
+}
+
+/**
+ * Redact raw guest invite URLs/tokens before persisting any preview text in D1 or logs.
+ */
+export function redactInviteTokens(text: string): string {
+  return text.replace(/https?:\/\/[^\s]+\/i\/[A-Za-z0-9_-]{16,}/g, "[INVITE_LINK_REDACTED]")
+    .replace(/\/i\/[A-Za-z0-9_-]{16,}/g, "/i/[REDACTED]");
 }
 
 function getAdapter(channel: "mock_v2" | "sms_disabled" | "messenger_disabled"): DeliveryAdapter {
@@ -23,6 +31,10 @@ function getAdapter(channel: "mock_v2" | "sms_disabled" | "messenger_disabled"):
   }
 }
 
+/**
+ * Single batched SQL query for up to 50 inviteIds (O(1) D1 queries for Free Tier).
+ * Strictly excludes revoked, expired, or inactive-guest invitations.
+ */
 export async function previewShareMessages(
   db: D1Database,
   env: Env,
@@ -30,31 +42,43 @@ export async function previewShareMessages(
   inviteIds: string[],
   messageTemplate?: string,
 ) {
-  const wedding = await db
-    .prepare("SELECT id, title FROM weddings WHERE id = ?")
-    .bind(weddingId)
-    .first<Pick<WeddingRow, "id" | "title">>();
+  const uniqueIds = Array.from(new Set(inviteIds));
+  const nowIso = new Date().toISOString();
+  const placeholders = uniqueIds.map(() => "?").join(", ");
 
-  if (!wedding) return null;
-
-  const previews = [];
-  for (const inviteId of inviteIds) {
-    const row = await db
+  const [wedding, rowsRes] = await Promise.all([
+    db
+      .prepare("SELECT id, title FROM weddings WHERE id = ?")
+      .bind(weddingId)
+      .first<Pick<WeddingRow, "id" | "title">>(),
+    db
       .prepare(
         `SELECT t.id AS invite_id, t.token_ciphertext, t.token_iv, g.display_name, g.salutation
          FROM invitation_tokens t
          JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
-         WHERE t.id = ? AND t.wedding_id = ? AND t.revoked_at IS NULL`,
+         WHERE t.wedding_id = ?
+           AND t.id IN (${placeholders})
+           AND t.revoked_at IS NULL
+           AND (t.expires_at IS NULL OR t.expires_at > ?)
+           AND g.active = 1`,
       )
-      .bind(inviteId, weddingId)
-      .first<{
+      .bind(weddingId, ...uniqueIds, nowIso)
+      .all<{
         invite_id: string;
         token_ciphertext: string | null;
         token_iv: string | null;
         display_name: string;
         salutation: string;
-      }>();
+      }>(),
+  ]);
 
+  if (!wedding) return null;
+
+  const rowById = new Map(rowsRes.results.map((r) => [r.invite_id, r]));
+  const previews = [];
+
+  for (const inviteId of uniqueIds) {
+    const row = rowById.get(inviteId);
     if (!row || !row.token_ciphertext || !row.token_iv) continue;
 
     const rawToken = await decryptToken(row.token_ciphertext, row.token_iv, env.TOKEN_ENCRYPTION_KEY);
@@ -82,6 +106,24 @@ export async function previewShareMessages(
   };
 }
 
+async function isActiveInvite(db: D1Database, weddingId: string, inviteId: string): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  const row = await db
+    .prepare(
+      `SELECT t.id
+       FROM invitation_tokens t
+       JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+       WHERE t.id = ?
+         AND t.wedding_id = ?
+         AND t.revoked_at IS NULL
+         AND (t.expires_at IS NULL OR t.expires_at > ?)
+         AND g.active = 1`,
+    )
+    .bind(inviteId, weddingId, nowIso)
+    .first<{ id: string }>();
+  return Boolean(row);
+}
+
 export async function markInviteSharedManually(
   db: D1Database,
   weddingId: string,
@@ -92,22 +134,35 @@ export async function markInviteSharedManually(
     messagePreview: string;
   },
 ) {
-  const invite = await db
-    .prepare("SELECT id FROM invitation_tokens WHERE id = ? AND wedding_id = ?")
-    .bind(input.inviteId, weddingId)
-    .first<{ id: string }>();
-
-  if (!invite) {
-    return { ok: false as const, status: 404 as const, error: "NOT_FOUND", message: "Invite not found" };
+  if (!(await isActiveInvite(db, weddingId, input.inviteId))) {
+    return {
+      ok: false as const,
+      status: 404 as const,
+      error: "NOT_FOUND",
+      message: "Active invite not found (may be revoked, expired, or guest inactive)",
+    };
   }
 
   const scopedKey = `share:${weddingId}:${input.idempotencyKey}`;
+  const redactedPreview = redactInviteTokens(sanitizePlainText(input.messagePreview)).slice(0, 600);
+  const requestFingerprint = await sha256Hex(
+    JSON.stringify({ inviteId: input.inviteId, messagePreview: redactedPreview }),
+  );
+
   const existing = await db
     .prepare("SELECT * FROM delivery_jobs WHERE idempotency_key = ?")
     .bind(scopedKey)
     .first<DeliveryJobRow>();
 
   if (existing) {
+    if (existing.request_fingerprint && existing.request_fingerprint !== requestFingerprint) {
+      return {
+        ok: false as const,
+        status: 409 as const,
+        error: "IDEMPOTENCY_CONFLICT",
+        message: "idempotencyKey was already used with a different delivery payload",
+      };
+    }
     return {
       ok: true as const,
       idempotentReplay: true,
@@ -118,16 +173,24 @@ export async function markInviteSharedManually(
 
   const jobId = `dlv_${crypto.randomUUID()}`;
   const nowIso = new Date().toISOString();
-  const safePreview = sanitizePlainText(input.messagePreview).slice(0, 600);
 
   await db
     .prepare(
       `INSERT INTO delivery_jobs (
         id, wedding_id, invite_id, channel, message_revision, message_preview,
-        idempotency_key, status, attempts, max_attempts, created_at, updated_at
-      ) VALUES (?, ?, ?, 'share_manual', 1, ?, ?, 'shared_manually', 1, 1, ?, ?)`,
+        idempotency_key, request_fingerprint, status, attempts, max_attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, 'share_manual', 1, ?, ?, ?, 'shared_manually', 1, 1, ?, ?)`,
     )
-    .bind(jobId, weddingId, input.inviteId, safePreview, scopedKey, nowIso, nowIso)
+    .bind(
+      jobId,
+      weddingId,
+      input.inviteId,
+      redactedPreview,
+      scopedKey,
+      requestFingerprint,
+      nowIso,
+      nowIso,
+    )
     .run();
 
   await recordAuditEvent(db, {
@@ -163,13 +226,13 @@ export async function runMockOutboxDispatch(
     maxAttempts: number;
   },
 ) {
-  const invite = await db
-    .prepare("SELECT id FROM invitation_tokens WHERE id = ? AND wedding_id = ?")
-    .bind(input.inviteId, weddingId)
-    .first<{ id: string }>();
-
-  if (!invite) {
-    return { ok: false as const, status: 404 as const, error: "NOT_FOUND", message: "Invite not found" };
+  if (!(await isActiveInvite(db, weddingId, input.inviteId))) {
+    return {
+      ok: false as const,
+      status: 404 as const,
+      error: "NOT_FOUND",
+      message: "Active invite not found (may be revoked, expired, or guest inactive)",
+    };
   }
 
   const adapter = getAdapter(input.channel);
@@ -183,10 +246,23 @@ export async function runMockOutboxDispatch(
   }
 
   const scopedKey = `outbox:${weddingId}:${input.idempotencyKey}`;
+  const requestFingerprint = await sha256Hex(
+    JSON.stringify({ inviteId: input.inviteId, channel: input.channel }),
+  );
+
   let job = await db
     .prepare("SELECT * FROM delivery_jobs WHERE idempotency_key = ?")
     .bind(scopedKey)
     .first<DeliveryJobRow>();
+
+  if (job && job.request_fingerprint && job.request_fingerprint !== requestFingerprint) {
+    return {
+      ok: false as const,
+      status: 409 as const,
+      error: "IDEMPOTENCY_CONFLICT",
+      message: "idempotencyKey was already used for a different invite or channel",
+    };
+  }
 
   // Terminal states are strictly idempotent — never re-dispatch!
   if (
@@ -250,9 +326,9 @@ export async function runMockOutboxDispatch(
       .prepare(
         `INSERT INTO delivery_jobs (
           id, wedding_id, invite_id, channel, message_revision, message_preview,
-          idempotency_key, status, attempts, max_attempts, next_retry_at,
+          idempotency_key, request_fingerprint, status, attempts, max_attempts, next_retry_at,
           last_error, provider_receipt_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 1, 'mock-outbox-simulation', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, 1, 'mock-outbox-simulation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         jobId,
@@ -260,6 +336,7 @@ export async function runMockOutboxDispatch(
         input.inviteId,
         input.channel,
         scopedKey,
+        requestFingerprint,
         nextStatus,
         nextAttempt,
         maxAttempts,

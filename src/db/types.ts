@@ -104,8 +104,9 @@ export interface InvitationTokenRow {
 
 export interface RsvpRow {
   id: string;
-  invite_id: string;
   wedding_id: string;
+  guest_id: string;
+  invite_id: string | null;
   event_id: string;
   status: "attending" | "declined" | "maybe";
   party_size: number;
@@ -114,25 +115,50 @@ export interface RsvpRow {
   updated_at: string;
 }
 
+export interface RsvpRequestRow {
+  id: string;
+  wedding_id: string;
+  guest_id: string;
+  event_id: string;
+  request_id: string;
+  payload_hash: string;
+  response_json: string;
+  created_at: string;
+}
+
 export interface WishRow {
   id: string;
-  invite_id: string;
   wedding_id: string;
+  guest_id: string;
+  invite_id: string | null;
   message: string;
   moderation_status: "private" | "pending" | "approved" | "rejected";
   idempotency_key: string;
+  payload_hash: string;
   created_at: string;
 }
 
 export interface GuestImportRow {
   id: string;
   wedding_id: string;
-  status: "previewed" | "committed" | "failed";
+  status: "in_progress" | "previewed" | "committed" | "failed";
+  request_fingerprint: string;
   counts_json: string;
   errors_json: string;
   result_json: string;
   idempotency_key: string;
   created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GuestImportItemRow {
+  import_id: string;
+  wedding_id: string;
+  row_number: number;
+  guest_id: string;
+  invite_id: string;
+  action: "created" | "updated";
   created_at: string;
 }
 
@@ -144,6 +170,7 @@ export interface DeliveryJobRow {
   message_revision: number;
   message_preview: string;
   idempotency_key: string;
+  request_fingerprint: string;
   status:
     | "draft"
     | "shared_manually"
