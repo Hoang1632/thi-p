@@ -39,16 +39,14 @@ export async function resolveActiveInvitationContext(
   rawToken: string,
 ): Promise<ResolvedActiveInvite | null> {
   const tokenHash = await sha256Hex(rawToken);
-  const nowIso = new Date().toISOString();
-
   const invite = await db
     .prepare(
       `SELECT * FROM invitation_tokens
        WHERE token_hash = ?
          AND revoked_at IS NULL
-         AND (expires_at IS NULL OR expires_at > ?)`,
+         AND (expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
     )
-    .bind(tokenHash, nowIso)
+    .bind(tokenHash)
     .first<InvitationTokenRow>();
 
   if (!invite) return null;
@@ -60,7 +58,7 @@ export async function resolveActiveInvitationContext(
       .first<GuestRow>(),
     db
       .prepare(
-        "SELECT * FROM weddings WHERE id = ? AND status = 'published' AND published_revision_id IS NOT NULL",
+        "SELECT * FROM weddings WHERE id = ? AND status = 'published' AND purged_at IS NULL AND published_revision_id IS NOT NULL",
       )
       .bind(invite.wedding_id)
       .first<WeddingRow>(),
@@ -187,8 +185,24 @@ export async function issueOrReissueGuestToken(
   expiresAt?: string | null,
 ): Promise<
   | { ok: true; invite: { inviteId: string; inviteUrl: string; expiresAt: string | null } }
-  | { ok: false; status: 404 | 409; error: string; message: string }
+  | { ok: false; status: 404 | 409 | 410; error: string; message: string }
 > {
+  const weddingState = await db
+    .prepare("SELECT purged_at FROM weddings WHERE id = ?")
+    .bind(weddingId)
+    .first<{ purged_at: string | null }>();
+  if (!weddingState) {
+    return { ok: false, status: 404, error: "NOT_FOUND", message: "Wedding not found" };
+  }
+  if (weddingState.purged_at !== null) {
+    return {
+      ok: false,
+      status: 410,
+      error: "WEDDING_PURGED",
+      message: "Wedding has been permanently purged and cannot issue or rotate tokens",
+    };
+  }
+
   const guest = await db
     .prepare("SELECT id FROM guests WHERE id = ? AND wedding_id = ? AND active = 1")
     .bind(guestId, weddingId)
@@ -353,19 +367,20 @@ export async function revealInviteLink(
   inviteId: string,
   actorId: string,
 ): Promise<{ inviteId: string; inviteUrl: string } | null> {
-  const nowIso = new Date().toISOString();
   const row = await db
     .prepare(
       `SELECT t.id, t.token_ciphertext, t.token_iv
        FROM invitation_tokens t
        JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+       JOIN weddings w ON w.id = t.wedding_id
        WHERE t.id = ?
          AND t.wedding_id = ?
          AND t.revoked_at IS NULL
-         AND (t.expires_at IS NULL OR t.expires_at > ?)
-         AND g.active = 1`,
+         AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         AND g.active = 1
+         AND w.purged_at IS NULL`,
     )
-    .bind(inviteId, weddingId, nowIso)
+    .bind(inviteId, weddingId)
     .first<{ id: string; token_ciphertext: string | null; token_iv: string | null }>();
 
   if (!row || !row.token_ciphertext || !row.token_iv) {

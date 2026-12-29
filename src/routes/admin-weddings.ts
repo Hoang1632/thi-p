@@ -9,7 +9,7 @@ import {
   updateWeddingSchema,
 } from "../security/validation";
 import { runAtomicBatch } from "../db/transactions";
-import { recordAuditEvent } from "../db/queries";
+import { isWeddingPurged, recordAuditEvent } from "../db/queries";
 import {
   buildValidatedWeddingSnapshot,
   publishWeddingRevision,
@@ -241,6 +241,12 @@ export function createAdminWeddingRoutes() {
     if (!existing) {
       return c.json({ error: "NOT_FOUND", message: "Wedding not found" }, 404);
     }
+    if (existing.purged_at !== null) {
+      return c.json(
+        { error: "WEDDING_PURGED", message: "Purged wedding is terminal and cannot be modified or reopened" },
+        410,
+      );
+    }
 
     const mergedTheme = parsed.data.theme
       ? { ...safeParseJsonObject(existing.theme_json), ...parsed.data.theme }
@@ -304,6 +310,9 @@ export function createAdminWeddingRoutes() {
     ]);
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
+    }
+    if (await isWeddingPurged(c.env.DB, weddingId)) {
+      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be modified" }, 410);
     }
 
     const rawBody = await c.req.json().catch(() => null);
@@ -390,6 +399,9 @@ export function createAdminWeddingRoutes() {
     ]);
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
+    }
+    if (await isWeddingPurged(c.env.DB, weddingId)) {
+      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be modified" }, 410);
     }
 
     const rawBody = await c.req.json().catch(() => null);
@@ -500,6 +512,9 @@ export function createAdminWeddingRoutes() {
     ]);
     if (!membership) {
       return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
+    }
+    if (await isWeddingPurged(c.env.DB, weddingId)) {
+      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be republished" }, 410);
     }
 
     const result = await publishWeddingRevision(c.env.DB, weddingId, admin.id);

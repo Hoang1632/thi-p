@@ -24,3 +24,14 @@ export function buildInviteUrl(origin: string, rawToken: string): string {
   const cleanOrigin = origin.replace(/\/+$/, "");
   return `${cleanOrigin}/i/${rawToken}`;
 }
+
+/**
+ * Check if a wedding has reached terminal retention-purged state (purged_at IS NOT NULL).
+ */
+export async function isWeddingPurged(db: D1Database, weddingId: string): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT purged_at FROM weddings WHERE id = ?")
+    .bind(weddingId)
+    .first<{ purged_at: string | null }>();
+  return Boolean(row && row.purged_at !== null);
+}

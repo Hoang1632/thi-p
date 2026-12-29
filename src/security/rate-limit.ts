@@ -45,11 +45,23 @@ export async function checkRateLimit(
   };
 }
 
+const PURGE_ELIGIBLE_WEDDING_SQL = `
+  EXISTS (
+    SELECT 1 FROM weddings
+    WHERE id = ?
+      AND status = 'archived'
+      AND purged_at IS NULL
+      AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)
+  )
+`;
+
 /**
  * Purge expired rate-limit buckets, expired/revoked sessions, and archived weddings past retention_days.
- * - Atomically tombstones each archived wedding with purged_at to guard archive/unarchive & concurrent cleanup races.
- * - Scrubs ALL guest PII including guest names stored in guest_imports.result_json / errors_json.
- * - Strictly idempotent: a purged wedding is NEVER counted a second time.
+ * - Executes ALL deletes, import-lease invalidation, PII scrubbing, AND setting weddings.purged_at
+ *   in ONE SINGLE ATOMIC db.batch() transaction per wedding.
+ * - If the batch fails transiently, NOTHING commits (purged_at stays NULL) so retry cleanly completes the purge.
+ * - If the wedding is unarchived or concurrently purged before the batch runs, every guarded statement
+ *   matches 0 rows and purgedArchivedWeddings is NOT incremented.
  */
 export async function runLifecycleCleanup(
   db: D1Database,
@@ -96,47 +108,63 @@ export async function runLifecycleCleanup(
 
   let purgedArchivedWeddings = 0;
   for (const w of expiredWeddings.results) {
-    // Atomically claim & tombstone the archived wedding (guards concurrent cleanup and unarchive races)
-    const claimed = await db
-      .prepare(
-        `UPDATE weddings
-         SET purged_at = ?
-         WHERE id = ?
-           AND status = 'archived'
-           AND purged_at IS NULL
-           AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)
-         RETURNING id`,
-      )
-      .bind(nowIso, w.id, nowIso)
-      .first<{ id: string }>();
-
-    if (!claimed) {
-      continue;
-    }
-
-    // Purge all guest PII, tokens, wishes, RSVPs, delivery jobs, and scrub guest_imports history
-    await db.batch([
-      db.prepare("DELETE FROM delivery_jobs WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM rsvp_requests WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM rsvps WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM wishes WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM invitation_tokens WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM guest_import_items WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM guest_events WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM invitations WHERE wedding_id = ?").bind(w.id),
-      db.prepare("DELETE FROM guests WHERE wedding_id = ?").bind(w.id),
+    // Single atomic SQLite transaction: guard + delete all guest PII + invalidate active import leases + scrub guest_imports + tombstone weddings.purged_at
+    const batchResults = await db.batch([
+      db
+        .prepare(`DELETE FROM delivery_jobs WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM rsvp_requests WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM rsvps WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM wishes WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM invitation_tokens WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM guest_import_items WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM guest_events WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM invitations WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
+      db
+        .prepare(`DELETE FROM guests WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`)
+        .bind(w.id, w.id, nowIso),
       db
         .prepare(
           `UPDATE guest_imports
-           SET result_json = '{"purged":true}',
+           SET status = CASE WHEN status = 'in_progress' THEN 'failed' ELSE status END,
+               lease_generation = lease_generation + 1,
+               result_json = '{"purged":true}',
                errors_json = '[]',
                counts_json = '{"purged":true}',
                updated_at = ?
-           WHERE wedding_id = ?`,
+           WHERE wedding_id = ? AND ${PURGE_ELIGIBLE_WEDDING_SQL}`,
         )
-        .bind(nowIso, w.id),
+        .bind(nowIso, w.id, w.id, nowIso),
+      db
+        .prepare(
+          `UPDATE weddings
+           SET purged_at = ?
+           WHERE id = ?
+             AND status = 'archived'
+             AND purged_at IS NULL
+             AND datetime(updated_at, '+' || retention_days || ' days') <= datetime(?)`,
+        )
+        .bind(nowIso, w.id, nowIso),
     ]);
-    purgedArchivedWeddings++;
+
+    const tombstoneResult = batchResults[batchResults.length - 1];
+    if ((tombstoneResult?.meta.changes ?? 0) === 1) {
+      purgedArchivedWeddings++;
+    }
   }
 
   return {

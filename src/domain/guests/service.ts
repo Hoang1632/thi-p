@@ -113,7 +113,7 @@ export type CommitGuestImportResult =
     }
   | {
       ok: false;
-      status: 400 | 409;
+      status: 400 | 409 | 410;
       error: string;
       message: string;
       details?: Record<string, unknown>;
@@ -185,7 +185,16 @@ async function loadCommittedInviteSummaries(
 }
 
 const IN_PROGRESS_STALE_MS = 30_000;
-const LEASE_GUARD_SQL = `EXISTS (SELECT 1 FROM guest_imports WHERE id = ? AND status = 'in_progress' AND lease_generation = ?)`;
+const LEASE_GUARD_SQL = `EXISTS (
+  SELECT 1
+  FROM guest_imports gi
+  JOIN weddings w ON w.id = gi.wedding_id
+  WHERE gi.id = ?
+    AND gi.status = 'in_progress'
+    AND gi.lease_generation = ?
+    AND w.purged_at IS NULL
+    AND w.status != 'archived'
+)`;
 
 export async function commitGuestImport(
   db: D1Database,
@@ -199,6 +208,28 @@ export async function commitGuestImport(
     expiresAt?: string | null;
   },
 ): Promise<CommitGuestImportResult> {
+  // Terminal purged / archived guard BEFORE reserving or replaying any import state
+  const weddingState = await db
+    .prepare("SELECT status, purged_at FROM weddings WHERE id = ?")
+    .bind(weddingId)
+    .first<{ status: string; purged_at: string | null }>();
+
+  if (!weddingState || weddingState.purged_at !== null) {
+    return {
+      ok: false,
+      status: 410,
+      error: "WEDDING_PURGED",
+      message: "Wedding has been permanently purged and cannot accept guest imports or replays",
+    };
+  }
+  if (weddingState.status === "archived") {
+    return {
+      ok: false,
+      status: 409,
+      error: "WEDDING_ARCHIVED",
+      message: "Archived wedding cannot accept guest imports",
+    };
+  }
   const requestFingerprint = await sha256Hex(
     JSON.stringify({
       csv: input.csv,
@@ -410,13 +441,21 @@ export async function commitGuestImport(
       const chunk = remainingRows.slice(start, start + CHUNK_SIZE);
       const chunkIso = new Date().toISOString();
 
-      // First statement in the batch refreshes lease heartbeat ONLY if we still own myLeaseGeneration
+      // First statement in the batch refreshes lease heartbeat ONLY if we still own myLeaseGeneration AND wedding is neither purged nor archived
       const statements: D1PreparedStatement[] = [
         db
           .prepare(
             `UPDATE guest_imports
              SET updated_at = ?
-             WHERE id = ? AND status = 'in_progress' AND lease_generation = ?`,
+             WHERE id = ?
+               AND status = 'in_progress'
+               AND lease_generation = ?
+               AND EXISTS (
+                 SELECT 1 FROM weddings w
+                 WHERE w.id = guest_imports.wedding_id
+                   AND w.purged_at IS NULL
+                   AND w.status != 'archived'
+               )`,
           )
           .bind(chunkIso, importId, myLeaseGeneration),
       ];
@@ -650,7 +689,15 @@ export async function commitGuestImport(
       .prepare(
         `UPDATE guest_imports
          SET status = 'committed', counts_json = ?, errors_json = ?, result_json = ?, updated_at = ?
-         WHERE id = ? AND status = 'in_progress' AND lease_generation = ?`,
+         WHERE id = ?
+           AND status = 'in_progress'
+           AND lease_generation = ?
+           AND EXISTS (
+             SELECT 1 FROM weddings w
+             WHERE w.id = guest_imports.wedding_id
+               AND w.purged_at IS NULL
+               AND w.status != 'archived'
+           )`,
       )
       .bind(
         JSON.stringify(counts),

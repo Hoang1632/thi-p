@@ -210,6 +210,9 @@ export async function publishWeddingRevision(
   if (!wedding) {
     return { ok: false, error: "Wedding not found" };
   }
+  if (wedding.purged_at !== null) {
+    return { ok: false, error: "Wedding has been permanently purged and cannot be published" };
+  }
 
   if (!isValidIanaTimezone(wedding.timezone)) {
     return {

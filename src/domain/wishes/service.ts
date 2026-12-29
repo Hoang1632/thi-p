@@ -93,7 +93,8 @@ export async function submitPublicWish(
 
   let insertRes: D1Result;
   try {
-    // Atomic commit-time guard: ONLY writes if token, guest, published revision, and guest event scope are STILL active at SQL execution time.
+    // Atomic commit-time guard: verifies live SQLite UTC expiry, active token/guest, published non-purged wedding,
+    // AND that at least one event in guest_events is STILL present in the immutable published revision snapshot.
     insertRes = await db
       .prepare(
         `INSERT INTO wishes (
@@ -105,14 +106,18 @@ export async function submitPublicWish(
           FROM invitation_tokens t
           JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
           JOIN weddings w ON w.id = t.wedding_id
+          JOIN publication_revisions pr ON pr.id = w.published_revision_id AND pr.wedding_id = w.id
           JOIN guest_events ge ON ge.guest_id = g.id AND ge.wedding_id = w.id
+          JOIN json_each(pr.validated_content_json, '$.events') pe
+            ON json_extract(pe.value, '$.id') = ge.event_id
           WHERE t.id = ?
             AND t.wedding_id = ?
             AND t.guest_id = ?
             AND t.revoked_at IS NULL
-            AND (t.expires_at IS NULL OR t.expires_at > ?)
+            AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             AND g.active = 1
             AND w.status = 'published'
+            AND w.purged_at IS NULL
             AND w.published_revision_id = ?
         )`,
       )
@@ -128,7 +133,6 @@ export async function submitPublicWish(
         ctx.invite.id,
         ctx.wedding.id,
         ctx.guest.id,
-        nowIso,
         ctx.revision.id,
       )
       .run();

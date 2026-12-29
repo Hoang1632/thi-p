@@ -29,20 +29,32 @@ export type SubmitRsvpResult =
     }
   | { ok: false; status: 400 | 404 | 409; error: string; message: string };
 
+/**
+ * Atomic commit-time SQL guard verifying:
+ * - token is non-revoked and not naturally expired at SQLite's live UTC clock ('now')
+ * - guest is active and current party_size_limit allows the requested partySize (or status='declined' with 0)
+ * - wedding is published (not archived/purged) at the exact validated revision
+ * - guest_events grants access to the event AND the event exists inside the immutable published revision snapshot
+ */
 const ACTIVE_RSVP_AUTH_GUARD_SQL = `
   EXISTS (
     SELECT 1
     FROM invitation_tokens t
     JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
     JOIN weddings w ON w.id = t.wedding_id
+    JOIN publication_revisions pr ON pr.id = w.published_revision_id AND pr.wedding_id = w.id
     JOIN guest_events ge ON ge.guest_id = g.id AND ge.wedding_id = w.id AND ge.event_id = ?
+    JOIN json_each(pr.validated_content_json, '$.events') pe
+      ON json_extract(pe.value, '$.id') = ge.event_id
     WHERE t.id = ?
       AND t.wedding_id = ?
       AND t.guest_id = ?
       AND t.revoked_at IS NULL
-      AND (t.expires_at IS NULL OR t.expires_at > ?)
+      AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       AND g.active = 1
+      AND (? = 'declined' OR ? <= g.party_size_limit)
       AND w.status = 'published'
+      AND w.purged_at IS NULL
       AND w.published_revision_id = ?
   )
 `;
@@ -133,8 +145,8 @@ export async function submitPublicRsvp(
     };
   }
 
-  // Determine canonical stable RSVP ID: reuse existing legacy row ID if present,
-  // otherwise derive deterministically from (wedding_id, guest_id, event_id) so concurrent initial writes return the exact same ID.
+  // Canonical stable RSVP ID: reuse existing legacy row ID if present,
+  // otherwise derive deterministically from (wedding_id, guest_id, event_id).
   const existingRsvp = await db
     .prepare("SELECT id FROM rsvps WHERE wedding_id = ? AND guest_id = ? AND event_id = ?")
     .bind(ctx.wedding.id, ctx.guest.id, input.eventId)
@@ -157,7 +169,6 @@ export async function submitPublicRsvp(
 
   let batchRes: D1Result[];
   try {
-    // Atomic commit-time guard: BOTH rsvp_requests and rsvps ONLY write if token, guest, published revision, and event scope are STILL active inside the SQLite transaction.
     batchRes = await runAtomicBatch(db, [
       db
         .prepare(
@@ -180,7 +191,8 @@ export async function submitPublicRsvp(
           ctx.invite.id,
           ctx.wedding.id,
           ctx.guest.id,
-          nowIso,
+          input.status,
+          effectivePartySize,
           ctx.revision.id,
         ),
       db
@@ -213,7 +225,8 @@ export async function submitPublicRsvp(
           ctx.invite.id,
           ctx.wedding.id,
           ctx.guest.id,
-          nowIso,
+          input.status,
+          effectivePartySize,
           ctx.revision.id,
         ),
     ]);
@@ -246,8 +259,27 @@ export async function submitPublicRsvp(
     throw err;
   }
 
-  // If either guarded statement wrote 0 rows, permission was revoked/expired/archived/modified right before commit
+  // Neither rsvp_requests nor rsvps committed — diagnose whether party_size_limit was reduced concurrently vs permission revoked
   if ((batchRes[0]?.meta.changes ?? 0) === 0 || (batchRes[1]?.meta.changes ?? 0) === 0) {
+    const currentGuest = await db
+      .prepare("SELECT party_size_limit, active FROM guests WHERE id = ? AND wedding_id = ?")
+      .bind(ctx.guest.id, ctx.wedding.id)
+      .first<{ party_size_limit: number; active: number }>();
+
+    if (
+      currentGuest &&
+      currentGuest.active === 1 &&
+      input.status !== "declined" &&
+      effectivePartySize > currentGuest.party_size_limit
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error: "PARTY_SIZE_LIMIT_EXCEEDED",
+        message: `partySize (${effectivePartySize}) exceeds updated guest partySizeLimit (${currentGuest.party_size_limit}); please refresh and retry`,
+      };
+    }
+
     return {
       ok: false,
       status: 404,
