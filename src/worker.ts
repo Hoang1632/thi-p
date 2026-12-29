@@ -3,6 +3,8 @@ import type { AuthenticatedAdmin } from "./auth/session";
 import { securityAndCorsMiddleware } from "./security/headers";
 import { createAdminAuthRoutes } from "./routes/admin-auth";
 import { createAdminWeddingRoutes } from "./routes/admin-weddings";
+import { createAdminGuestRoutes } from "./routes/admin-guests";
+import { createPublicInviteRoutes } from "./routes/public-invites";
 
 export type AppEnv = {
   Bindings: Env;
@@ -26,6 +28,8 @@ export function createApp() {
 
   app.route("/api/v1/admin/auth", createAdminAuthRoutes());
   app.route("/api/v1/admin/weddings", createAdminWeddingRoutes());
+  app.route("/api/v1/admin/weddings", createAdminGuestRoutes());
+  app.route("/api/v1/public/invitation", createPublicInviteRoutes());
 
   app.notFound((c) => {
     return c.json(
