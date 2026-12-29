@@ -5,10 +5,253 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex,nofollow" />
   <meta name="referrer" content="no-referrer" />
-  <title>Wedding Core — Technical Smoke Harness</title>
+  <title>Wedding Core V1.1 — Technical API Smoke Harness</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 16px; background: #111; color: #eee; font-size: 13px; }
+    h1, h2 { margin: 0 0 8px 0; font-size: 15px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin-top: 12px; }
+    .box { border: 1px solid #333; padding: 12px; border-radius: 6px; background: #181818; }
+    label { display: block; margin-top: 6px; color: #aaa; font-size: 12px; }
+    input, textarea, select { width: 100%; box-sizing: border-box; margin-top: 3px; padding: 6px; background: #0f0f0f; color: #eee; border: 1px solid #444; border-radius: 4px; font-family: inherit; font-size: 12px; }
+    button { margin-top: 8px; margin-right: 6px; padding: 6px 10px; background: #2b6cb0; color: #fff; border: 0; border-radius: 4px; cursor: pointer; font-family: inherit; font-size: 12px; }
+    button.sec { background: #333; }
+    pre { background: #0a0a0a; border: 1px solid #333; padding: 10px; overflow: auto; max-height: 360px; white-space: pre-wrap; font-size: 12px; }
+  </style>
 </head>
 <body>
-  <h1>Wedding Core V1.1 — Technical Smoke Harness</h1>
-  <p>Minimal technical console (full interactive smoke tester built in Gate C5).</p>
+  <h1>Wedding Core V1.1 — Technical API Smoke Harness (No Commercial Theme)</h1>
+  <div>
+    <label>Core API Base URL</label>
+    <input id="baseUrl" value="" placeholder="http://127.0.0.1:8787" />
+  </div>
+
+  <div class="grid">
+    <div class="box">
+      <h2>1. Health &amp; Studio Auth (C1)</h2>
+      <label>Bootstrap Key (dev only)</label>
+      <input id="bootstrapKey" value="dev-only-bootstrap-key-change-me" />
+      <label>Email / Password</label>
+      <input id="email" value="studio@demo.local" />
+      <input id="password" type="password" value="StudioPass!2026" />
+      <button onclick="callHealth()">GET /health</button>
+      <button onclick="bootstrapAdmin()">Bootstrap</button>
+      <button onclick="loginAdmin()">Login</button>
+      <label>Session Bearer Token</label>
+      <input id="adminToken" placeholder="Auto-filled after login" />
+    </div>
+
+    <div class="box">
+      <h2>2. Wedding &amp; Publish (C1)</h2>
+      <label>Slug</label>
+      <input id="slug" value="minh-anh-hoang-nam-smoke" />
+      <label>Wedding ID</label>
+      <input id="weddingId" placeholder="Auto-filled after create" />
+      <label>Event ID</label>
+      <input id="eventId" placeholder="Auto-filled after add event" />
+      <button onclick="createWedding()">Create Draft</button>
+      <button onclick="addEvent()">Add Event</button>
+      <button onclick="publishWedding()">Publish Rev</button>
+      <button class="sec" onclick="previewDraft()">Admin Preview</button>
+    </div>
+
+    <div class="box">
+      <h2>3. CSV Import &amp; Guest Tokens (C2)</h2>
+      <textarea id="csv" rows="4">display_name,salutation,party_size_limit,event_slugs
+Bạn Minh Phương,Thân mời,2,thanh-hon
+Anh Quốc Bảo,Kính mời,3,thanh-hon</textarea>
+      <button onclick="previewCsv()">CSV Preview</button>
+      <button onclick="commitCsv()">CSV Commit</button>
+      <label>Guest Raw Token (for Public API)</label>
+      <input id="guestToken" placeholder="Auto-filled from first committed invite" />
+      <label>First Invite ID</label>
+      <input id="inviteId" placeholder="Auto-filled" />
+    </div>
+
+    <div class="box">
+      <h2>4. Public Resolve, RSVP, Wish &amp; Share (C2–C4)</h2>
+      <button onclick="resolveGuest()">POST /public/invitation/resolve</button>
+      <button onclick="submitRsvp()">POST /public/rsvp</button>
+      <label>Wish Message (try XSS payload)</label>
+      <input id="wishMsg" value="Chúc mừng trăm năm hạnh phúc! <script>alert(1)</script>" />
+      <button onclick="submitWish()">POST /public/wishes</button>
+      <button class="sec" onclick="previewShare()">Share Preview</button>
+      <button class="sec" onclick="mock429()">Mock Outbox 429</button>
+    </div>
+  </div>
+
+  <h2 style="margin-top: 14px;">HTTP Response Output</h2>
+  <pre id="out">// Click any button to execute live API requests...</pre>
+
+  <script>
+    const baseInput = document.getElementById("baseUrl");
+    baseInput.value = window.location.origin.startsWith("http") ? window.location.origin : "http://127.0.0.1:8787";
+
+    async function api(path, opts = {}) {
+      const url = baseInput.value.replace(/\/+$/, "") + path;
+      const res = await fetch(url, opts);
+      const text = await res.text();
+      let parsed = text;
+      try { parsed = JSON.parse(text); } catch {}
+      document.getElementById("out").textContent =
+        `${opts.method || "GET"} ${path}\nHTTP ${res.status}\nCache-Control: ${res.headers.get("Cache-Control")}\nReferrer-Policy: ${res.headers.get("Referrer-Policy")}\n\n` +
+        (typeof parsed === "string" ? parsed : JSON.stringify(parsed, null, 2));
+      return { status: res.status, data: parsed };
+    }
+
+    function authHeaders() {
+      return {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + document.getElementById("adminToken").value.trim(),
+      };
+    }
+
+    const callHealth = () => api("/health");
+
+    const bootstrapAdmin = () =>
+      api("/api/v1/admin/auth/bootstrap", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Key": document.getElementById("bootstrapKey").value.trim(),
+        },
+        body: JSON.stringify({
+          email: document.getElementById("email").value.trim(),
+          displayName: "Smoke Studio Admin",
+          password: document.getElementById("password").value,
+        }),
+      });
+
+    async function loginAdmin() {
+      const res = await api("/api/v1/admin/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: document.getElementById("email").value.trim(),
+          password: document.getElementById("password").value,
+        }),
+      });
+      if (res.data && res.data.token) document.getElementById("adminToken").value = res.data.token;
+    }
+
+    async function createWedding() {
+      const res = await api("/api/v1/admin/weddings", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          slug: document.getElementById("slug").value.trim(),
+          title: "Minh Anh & Hoàng Nam",
+          brideName: "Nguyễn Minh Anh",
+          groomName: "Trần Hoàng Nam",
+          templateId: "ivory",
+          templateVersion: "1",
+        }),
+      });
+      if (res.data && res.data.wedding) document.getElementById("weddingId").value = res.data.wedding.id;
+    }
+
+    async function addEvent() {
+      const wid = document.getElementById("weddingId").value.trim();
+      const res = await api(`/api/v1/admin/weddings/${wid}/events`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          slug: "thanh-hon",
+          side: "groom",
+          title: "Lễ Thành Hôn",
+          localDatetime: "2027-05-30T11:00:00",
+          timezone: "Asia/Ho_Chi_Minh",
+          venue: "Trung tâm Minh Họa",
+        }),
+      });
+      if (res.data && res.data.event) document.getElementById("eventId").value = res.data.event.id;
+    }
+
+    const previewDraft = () =>
+      api(`/api/v1/admin/weddings/${document.getElementById("weddingId").value.trim()}/preview`, {
+        headers: authHeaders(),
+      });
+
+    const publishWedding = () =>
+      api(`/api/v1/admin/weddings/${document.getElementById("weddingId").value.trim()}/publish`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+
+    const previewCsv = () =>
+      api(`/api/v1/admin/weddings/${document.getElementById("weddingId").value.trim()}/import/preview`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ csv: document.getElementById("csv").value }),
+      });
+
+    async function commitCsv() {
+      const wid = document.getElementById("weddingId").value.trim();
+      const res = await api(`/api/v1/admin/weddings/${wid}/import/commit`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          csv: document.getElementById("csv").value,
+          idempotencyKey: "smoke-import-" + wid,
+          duplicateStrategy: "create_separate",
+        }),
+      });
+      if (res.data && res.data.invites && res.data.invites[0]) {
+        const first = res.data.invites[0];
+        document.getElementById("inviteId").value = first.inviteId;
+        document.getElementById("guestToken").value = first.inviteUrl.split("/i/")[1] || "";
+      }
+    }
+
+    const resolveGuest = () =>
+      api("/api/v1/public/invitation/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: document.getElementById("guestToken").value.trim() }),
+      });
+
+    const submitRsvp = () =>
+      api("/api/v1/public/rsvp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: document.getElementById("guestToken").value.trim(),
+          eventId: document.getElementById("eventId").value.trim(),
+          status: "attending",
+          partySize: 2,
+          requestId: "smoke-rsvp-" + Date.now(),
+        }),
+      });
+
+    const submitWish = () =>
+      api("/api/v1/public/wishes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: document.getElementById("guestToken").value.trim(),
+          message: document.getElementById("wishMsg").value,
+          requestId: "smoke-wish-" + Date.now(),
+        }),
+      });
+
+    const previewShare = () =>
+      api(`/api/v1/admin/weddings/${document.getElementById("weddingId").value.trim()}/deliveries/preview`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ inviteIds: [document.getElementById("inviteId").value.trim()] }),
+      });
+
+    const mock429 = () =>
+      api(`/api/v1/admin/weddings/${document.getElementById("weddingId").value.trim()}/deliveries/mock-dispatch`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          inviteId: document.getElementById("inviteId").value.trim(),
+          idempotencyKey: "smoke-mock429-" + document.getElementById("inviteId").value.trim(),
+          channel: "mock_v2",
+          simulateOutcome: "rate_limit_429",
+          maxAttempts: 2,
+        }),
+      });
+  </script>
 </body>
 </html>

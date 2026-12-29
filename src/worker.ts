@@ -8,6 +8,7 @@ import { createAdminDeliveryRoutes } from "./routes/admin-deliveries";
 import { createPublicInviteRoutes } from "./routes/public-invites";
 import { createPublicRsvpRoutes } from "./routes/public-rsvp";
 import { createPublicWishRoutes } from "./routes/public-wishes";
+import { createSmokeAndContractRoutes } from "./routes/smoke";
 
 export type AppEnv = {
   Bindings: Env;
@@ -29,6 +30,7 @@ export function createApp() {
     });
   });
 
+  app.route("/", createSmokeAndContractRoutes());
   app.route("/api/v1/admin/auth", createAdminAuthRoutes());
   app.route("/api/v1/admin/weddings", createAdminWeddingRoutes());
   app.route("/api/v1/admin/weddings", createAdminGuestRoutes());
