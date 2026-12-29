@@ -1,0 +1,85 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> wedding-core@1.0.0 test
+> vitest run tests/e2e/dot-review-round4.test.ts
+
+
+ RUN  v5.1.2 /tmp/wedding-review-round4
+
+[vpw:warn] Missing required secrets: SESSION_SECRET, TOKEN_ENCRYPTION_KEY, BOOTSTRAP_ADMIN_KEY. Add them to .dev.vars, .env, or set as environment variables.
+stdout | tests/e2e/dot-review-round4.test.ts > R4 purge and publish interleaving preserves terminal state
+publish after purge true true published true 1 2
+
+stdout | tests/e2e/dot-review-round4.test.ts > R4 in-flight PATCH cannot reopen a purged wedding
+patch after purge true 200 draft Synthetic Reopen true
+
+ ❯ tests/e2e/dot-review-round4.test.ts (3 tests | 2 failed) 262ms
+   × R4 purge and publish interleaving preserves terminal state 106ms
+   × R4 in-flight PATCH cannot reopen a purged wedding 68ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/e2e/dot-review-round4.test.ts > R4 purge and publish interleaving preserves terminal state
+AssertionError: expected [ true, true, 'published', true, 2 ] to deeply equal [ true, false, 'archived', true, 1 ]
+
+- Expected
++ Received
+
+  [
+    true,
+-   false,
+-   "archived",
+    true,
+-   1,
++   "published",
++   true,
++   2,
+  ]
+
+ ❯ tests/e2e/dot-review-round4.test.ts:124:5
+    122|  const s=await imported("r4-purge-rollback");
+    123|  await db.prepare("UPDATE weddings SET status='archived', updated_at='…
+    124|  const wrapped=new Proxy(db,{get(target,prop,receiver){
+       |     ^
+    125|    if(prop==="batch")return async(stmts:D1PreparedStatement[])=>db.bat…
+    126|    if(prop==="prepare")return db.prepare.bind(db);
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  tests/e2e/dot-review-round4.test.ts > R4 in-flight PATCH cannot reopen a purged wedding
+AssertionError: expected [ true, 200, 'draft', …(2) ] to deeply equal [ true, 410, 'archived', …(2) ]
+
+- Expected
++ Received
+
+  [
+    true,
+-   410,
+-   "archived",
+-   "Wedding r4-purge-patch",
++   200,
++   "draft",
++   "Synthetic Reopen",
+    true,
+  ]
+
+ ❯ tests/e2e/dot-review-round4.test.ts:205:5
+    164|  console.log("patch after purge",injected,response.status,state?.statu…
+    165|  expect([injected,response.status,state?.status,state?.title,Boolean(s…
+    166| });
+       |    ^
+    167|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  21:32:51
+   Duration  1.93s (transform 55%, tests 22%, setup 20%, worker 2%)
+
+npm notice
+npm notice New major version of npm available! 11.21.3 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
