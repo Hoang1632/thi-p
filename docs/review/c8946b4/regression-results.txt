@@ -1,0 +1,133 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> wedding-core@1.0.0 test
+> vitest run tests/e2e/dot-review-round5.test.ts
+
+
+ RUN  v5.1.2 /tmp/wedding-review-round5
+
+[vpw:warn] Missing required secrets: SESSION_SECRET, TOKEN_ENCRYPTION_KEY, BOOTSTRAP_ADMIN_KEY. Add them to .dev.vars, .env, or set as environment variables.
+stdout | tests/e2e/dot-review-round5.test.ts > R5 in-flight public open cannot record a view after wedding deadline
+open after deadline true true true
+
+stdout | tests/e2e/dot-review-round5.test.ts > R5 in-flight public resolve cannot disclose guest after wedding deadline
+resolve after deadline true 200 true
+
+stdout | tests/e2e/dot-review-round5.test.ts > R5 in-flight admin PATCH cannot mutate expired wedding before cleanup
+patch after deadline true 200 Synthetic Late Update
+
+stdout | tests/e2e/dot-review-round5.test.ts > R5 earlier archive-retention purge must not prevent full expiry cleanup
+archive-first then expires Wedding r5-archive-first true 1 1
+
+ ❯ tests/e2e/dot-review-round5.test.ts (4 tests | 4 failed) 2567ms
+   × R5 in-flight public open cannot record a view after wedding deadline 837ms
+   × R5 in-flight public resolve cannot disclose guest after wedding deadline 823ms
+   × R5 in-flight admin PATCH cannot mutate expired wedding before cleanup 820ms
+   × R5 earlier archive-retention purge must not prevent full expiry cleanup 67ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/e2e/dot-review-round5.test.ts > R5 in-flight public open cannot record a view after wedding deadline
+AssertionError: expected [ true, true, …(1) ] to deeply equal [ true, false, null ]
+
+- Expected
++ Received
+
+  [
+    true,
+-   false,
+-   null,
++   true,
++   "2026-12-29T14:51:12.203Z",
+  ]
+
+ ❯ tests/e2e/dot-review-round5.test.ts:145:5
+
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  tests/e2e/dot-review-round5.test.ts > R5 in-flight public resolve cannot disclose guest after wedding deadline
+AssertionError: expected [ true, 200, true ] to deeply equal [ true, 404, false ]
+
+- Expected
++ Received
+
+  [
+    true,
+-   404,
+-   false,
++   200,
++   true,
+  ]
+
+ ❯ tests/e2e/dot-review-round5.test.ts:169:5
+    160|  console.log("archive-first then expires",row?.title,Boolean(row?.publ…
+    161|  expect([row?.title,row?.bride_name,row?.published_revision_id,events,…
+    162| });
+       |    ^
+    163|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  tests/e2e/dot-review-round5.test.ts > R5 in-flight admin PATCH cannot mutate expired wedding before cleanup
+AssertionError: expected [ true, 200, 'Synthetic Late Update' ] to deeply equal [ Array(3) ]
+
+- Expected
++ Received
+
+  [
+    true,
+-   410,
+-   "Wedding r5-expire-patch",
++   200,
++   "Synthetic Late Update",
+  ]
+
+ ❯ tests/e2e/dot-review-round5.test.ts:196:5
+    160|  console.log("archive-first then expires",row?.title,Boolean(row?.publ…
+    161|  expect([row?.title,row?.bride_name,row?.published_revision_id,events,…
+    162| });
+       |    ^
+    163|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  tests/e2e/dot-review-round5.test.ts > R5 earlier archive-retention purge must not prevent full expiry cleanup
+AssertionError: expected [ 'Wedding r5-archive-first', …(4) ] to deeply equal [ Array(5) ]
+
+- Expected
++ Received
+
+  [
+-   "[PURGED]",
+-   "[PURGED]",
+-   null,
+-   0,
+-   0,
++   "Wedding r5-archive-first",
++   "Minh Anh",
++   "rev_d1cf1bf2-5e2c-44d5-b3e0-2e8a4e6ab237",
++   1,
++   1,
+  ]
+
+ ❯ tests/e2e/dot-review-round5.test.ts:219:5
+    160|  console.log("archive-first then expires",row?.title,Boolean(row?.publ…
+    161|  expect([row?.title,row?.bride_name,row?.published_revision_id,events,…
+    162| });
+       |    ^
+    163|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  4 failed (4)
+   Start at  21:51:10
+   Duration  4.55s (tests 69%, transform 23%, setup 8%, worker 1%)
+
+npm notice
+npm notice New major version of npm available! 11.21.3 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
