@@ -5,6 +5,8 @@ import { createAdminAuthRoutes } from "./routes/admin-auth";
 import { createAdminWeddingRoutes } from "./routes/admin-weddings";
 import { createAdminGuestRoutes } from "./routes/admin-guests";
 import { createPublicInviteRoutes } from "./routes/public-invites";
+import { createPublicRsvpRoutes } from "./routes/public-rsvp";
+import { createPublicWishRoutes } from "./routes/public-wishes";
 
 export type AppEnv = {
   Bindings: Env;
@@ -30,6 +32,8 @@ export function createApp() {
   app.route("/api/v1/admin/weddings", createAdminWeddingRoutes());
   app.route("/api/v1/admin/weddings", createAdminGuestRoutes());
   app.route("/api/v1/public/invitation", createPublicInviteRoutes());
+  app.route("/api/v1/public/rsvp", createPublicRsvpRoutes());
+  app.route("/api/v1/public/wishes", createPublicWishRoutes());
 
   app.notFound((c) => {
     return c.json(

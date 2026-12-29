@@ -4,6 +4,7 @@ import { assertWeddingMembership, requireAdminAuth } from "../auth/permissions";
 import {
   csvCommitSchema,
   csvPreviewSchema,
+  escapeCsvCell,
   inviteActionSchema,
 } from "../security/validation";
 import { commitGuestImport, previewGuestImport } from "../domain/guests/service";
@@ -205,6 +206,270 @@ export function createAdminGuestRoutes() {
         lastOpenedAt: g.last_opened_at,
         createdAt: g.created_at,
       })),
+    });
+  });
+
+  // Paginated RSVPs + per-event summary
+  router.get("/:id/rsvps", async (c) => {
+    const admin = c.get("adminUser");
+    const weddingId = c.req.param("id");
+    const membership = await assertWeddingMembership(c.env.DB, admin, weddingId);
+    if (!membership) {
+      return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
+    }
+
+    const page = Math.max(1, Number(c.req.query("page") ?? 1) || 1);
+    const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? 50) || 50));
+    const offset = (page - 1) * limit;
+
+    const [totalRow, rowsRes, summaryRes] = await Promise.all([
+      c.env.DB.prepare("SELECT COUNT(*) AS total FROM rsvps WHERE wedding_id = ?")
+        .bind(weddingId)
+        .first<{ total: number }>(),
+      c.env.DB.prepare(
+        `SELECT r.id, r.invite_id, r.event_id, e.title AS event_title,
+                g.display_name, g.salutation, r.status, r.party_size, r.note, r.updated_at
+         FROM rsvps r
+         JOIN invitation_tokens t ON t.id = r.invite_id AND t.wedding_id = r.wedding_id
+         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN wedding_events e ON e.id = r.event_id AND e.wedding_id = r.wedding_id
+         WHERE r.wedding_id = ?
+         ORDER BY r.updated_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(weddingId, limit, offset)
+        .all<{
+          id: string;
+          invite_id: string;
+          event_id: string;
+          event_title: string;
+          display_name: string;
+          salutation: string;
+          status: string;
+          party_size: number;
+          note: string | null;
+          updated_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT event_id,
+                SUM(CASE WHEN status = 'attending' THEN 1 ELSE 0 END) AS attending_count,
+                SUM(CASE WHEN status = 'declined' THEN 1 ELSE 0 END) AS declined_count,
+                SUM(CASE WHEN status = 'maybe' THEN 1 ELSE 0 END) AS maybe_count,
+                SUM(CASE WHEN status = 'attending' THEN party_size ELSE 0 END) AS attending_party_size
+         FROM rsvps
+         WHERE wedding_id = ?
+         GROUP BY event_id`,
+      )
+        .bind(weddingId)
+        .all<{
+          event_id: string;
+          attending_count: number;
+          declined_count: number;
+          maybe_count: number;
+          attending_party_size: number;
+        }>(),
+    ]);
+
+    return c.json({
+      page,
+      limit,
+      total: totalRow?.total ?? 0,
+      summaryByEvent: summaryRes.results.map((s) => ({
+        eventId: s.event_id,
+        attendingCount: s.attending_count,
+        declinedCount: s.declined_count,
+        maybeCount: s.maybe_count,
+        attendingPartySize: s.attending_party_size,
+      })),
+      rsvps: rowsRes.results.map((r) => ({
+        id: r.id,
+        inviteId: r.invite_id,
+        eventId: r.event_id,
+        eventTitle: r.event_title,
+        guestDisplayName: r.display_name,
+        guestSalutation: r.salutation,
+        status: r.status,
+        partySize: r.party_size,
+        note: r.note,
+        updatedAt: r.updated_at,
+      })),
+    });
+  });
+
+  // Paginated private wishes (admin/authorized viewer only)
+  router.get("/:id/wishes", async (c) => {
+    const admin = c.get("adminUser");
+    const weddingId = c.req.param("id");
+    const membership = await assertWeddingMembership(c.env.DB, admin, weddingId);
+    if (!membership) {
+      return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
+    }
+
+    const page = Math.max(1, Number(c.req.query("page") ?? 1) || 1);
+    const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? 50) || 50));
+    const offset = (page - 1) * limit;
+
+    const [totalRow, wishesRes] = await Promise.all([
+      c.env.DB.prepare("SELECT COUNT(*) AS total FROM wishes WHERE wedding_id = ?")
+        .bind(weddingId)
+        .first<{ total: number }>(),
+      c.env.DB.prepare(
+        `SELECT w.id, w.invite_id, g.display_name, g.salutation,
+                w.message, w.moderation_status, w.created_at
+         FROM wishes w
+         JOIN invitation_tokens t ON t.id = w.invite_id AND t.wedding_id = w.wedding_id
+         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         WHERE w.wedding_id = ?
+         ORDER BY w.created_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(weddingId, limit, offset)
+        .all<{
+          id: string;
+          invite_id: string;
+          display_name: string;
+          salutation: string;
+          message: string;
+          moderation_status: string;
+          created_at: string;
+        }>(),
+    ]);
+
+    return c.json({
+      page,
+      limit,
+      total: totalRow?.total ?? 0,
+      wishes: wishesRes.results.map((w) => ({
+        id: w.id,
+        inviteId: w.invite_id,
+        guestDisplayName: w.display_name,
+        guestSalutation: w.salutation,
+        message: w.message,
+        moderationStatus: w.moderation_status,
+        createdAt: w.created_at,
+      })),
+    });
+  });
+
+  // Safe CSV Export (UTF-8 BOM + spreadsheet formula injection protection)
+  router.get("/:id/export", async (c) => {
+    const admin = c.get("adminUser");
+    const weddingId = c.req.param("id");
+    const membership = await assertWeddingMembership(c.env.DB, admin, weddingId);
+    if (!membership) {
+      return c.json({ error: "FORBIDDEN", message: "Access denied" }, 403);
+    }
+
+    const exportType = c.req.query("type") ?? "rsvps";
+    if (!["guests", "rsvps", "wishes"].includes(exportType)) {
+      return c.json(
+        { error: "VALIDATION_ERROR", message: "type must be guests, rsvps, or wishes" },
+        400,
+      );
+    }
+
+    let lines: string[] = [];
+
+    if (exportType === "guests") {
+      const res = await c.env.DB.prepare(
+        `SELECT display_name, salutation, party_size_limit, contact_phone, notes, created_at
+         FROM guests WHERE wedding_id = ? AND active = 1 ORDER BY created_at ASC`,
+      )
+        .bind(weddingId)
+        .all<{
+          display_name: string;
+          salutation: string;
+          party_size_limit: number;
+          contact_phone: string | null;
+          notes: string | null;
+          created_at: string;
+        }>();
+      lines = [
+        "display_name,salutation,party_size_limit,contact_phone,notes,created_at",
+        ...res.results.map((g) =>
+          [
+            escapeCsvCell(g.display_name),
+            escapeCsvCell(g.salutation),
+            escapeCsvCell(g.party_size_limit),
+            escapeCsvCell(g.contact_phone),
+            escapeCsvCell(g.notes),
+            escapeCsvCell(g.created_at),
+          ].join(","),
+        ),
+      ];
+    } else if (exportType === "rsvps") {
+      const res = await c.env.DB.prepare(
+        `SELECT g.display_name, g.salutation, e.title AS event_title, r.status, r.party_size, r.note, r.updated_at
+         FROM rsvps r
+         JOIN invitation_tokens t ON t.id = r.invite_id AND t.wedding_id = r.wedding_id
+         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         JOIN wedding_events e ON e.id = r.event_id AND e.wedding_id = r.wedding_id
+         WHERE r.wedding_id = ?
+         ORDER BY r.updated_at DESC`,
+      )
+        .bind(weddingId)
+        .all<{
+          display_name: string;
+          salutation: string;
+          event_title: string;
+          status: string;
+          party_size: number;
+          note: string | null;
+          updated_at: string;
+        }>();
+      lines = [
+        "display_name,salutation,event_title,status,party_size,note,updated_at",
+        ...res.results.map((r) =>
+          [
+            escapeCsvCell(r.display_name),
+            escapeCsvCell(r.salutation),
+            escapeCsvCell(r.event_title),
+            escapeCsvCell(r.status),
+            escapeCsvCell(r.party_size),
+            escapeCsvCell(r.note),
+            escapeCsvCell(r.updated_at),
+          ].join(","),
+        ),
+      ];
+    } else {
+      const res = await c.env.DB.prepare(
+        `SELECT g.display_name, g.salutation, w.message, w.moderation_status, w.created_at
+         FROM wishes w
+         JOIN invitation_tokens t ON t.id = w.invite_id AND t.wedding_id = w.wedding_id
+         JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+         WHERE w.wedding_id = ?
+         ORDER BY w.created_at DESC`,
+      )
+        .bind(weddingId)
+        .all<{
+          display_name: string;
+          salutation: string;
+          message: string;
+          moderation_status: string;
+          created_at: string;
+        }>();
+      lines = [
+        "display_name,salutation,message,moderation_status,created_at",
+        ...res.results.map((w) =>
+          [
+            escapeCsvCell(w.display_name),
+            escapeCsvCell(w.salutation),
+            escapeCsvCell(w.message),
+            escapeCsvCell(w.moderation_status),
+            escapeCsvCell(w.created_at),
+          ].join(","),
+        ),
+      ];
+    }
+
+    const csvBody = `\uFEFF${lines.join("\r\n")}`;
+    return new Response(csvBody, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="wedding-${exportType}.csv"`,
+        "Cache-Control": "no-store",
+      },
     });
   });
 
