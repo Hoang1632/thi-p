@@ -1,0 +1,82 @@
+{
+  "description": "Fake demo fixture for Wedding Core V1.1 contract & automated tests (zero real PII).",
+  "publicInvitationDto": {
+    "apiVersion": "1",
+    "wedding": {
+      "title": "Minh Anh & Hoàng Nam",
+      "template": {
+        "id": "ivory",
+        "version": "1"
+      },
+      "theme": {
+        "accent": "#922B3E",
+        "background": "#FAF6F1"
+      },
+      "couple": {
+        "bride": "Nguyễn Minh Anh",
+        "groom": "Trần Hoàng Nam",
+        "brideParents": "Ông Nguyễn Văn Hùng & Bà Lê Thị Lan",
+        "groomParents": "Ông Trần Minh Đức & Bà Phạm Thu Hà"
+      },
+      "story": "Hành trình từ những ngày đầu quen nhau đến ngày chung đôi (nội dung giả lập minh họa).",
+      "events": [
+        {
+          "id": "evt_demo_vu_quy",
+          "side": "bride",
+          "title": "Lễ Vu Quy & Tiệc Nhà Gái",
+          "localDatetime": "2027-05-29T10:30:00",
+          "timezone": "Asia/Ho_Chi_Minh",
+          "venue": "Tư gia Nhà Gái (Địa điểm minh họa)",
+          "address": "123 Đường Mẫu, Quận Hoàn Kiếm, Hà Nội",
+          "mapsUrl": "https://maps.google.com/?q=21.0285,105.8542",
+          "lunarDateDisplay": "Ngày 24 tháng 04 năm Đinh Mùi"
+        },
+        {
+          "id": "evt_demo_thanh_hon",
+          "side": "groom",
+          "title": "Lễ Thành Hôn & Tiệc Cưới",
+          "localDatetime": "2027-05-30T11:00:00",
+          "timezone": "Asia/Ho_Chi_Minh",
+          "venue": "Trung tâm Tiệc cưới Minh Họa",
+          "address": "456 Đường Demo, Quận Ba Đình, Hà Nội",
+          "mapsUrl": "https://maps.google.com/?q=21.0333,105.8194",
+          "lunarDateDisplay": "Ngày 25 tháng 04 năm Đinh Mùi"
+        }
+      ],
+      "images": [
+        {
+          "url": "/assets/demo-hero.webp",
+          "alt": "Ảnh bìa minh họa",
+          "width": 1200,
+          "height": 1600
+        },
+        {
+          "url": "/assets/demo-couple.webp",
+          "alt": "Ảnh đôi minh họa",
+          "width": 1200,
+          "height": 800
+        }
+      ]
+    },
+    "guest": {
+      "displayName": "Bạn Minh Phương",
+      "salutation": "Thân mời",
+      "partySizeLimit": 2,
+      "rsvps": []
+    },
+    "capabilities": {
+      "rsvp": true,
+      "wishes": true,
+      "publicGuestbook": false
+    }
+  },
+  "sampleGuestsCsv": "display_name,salutation,party_size_limit,event_slugs,contact_phone,facebook_url\nBạn Minh Phương,Thân mời,2,vu-quy|thanh-hon,0900000001,\nAnh Quốc Bảo,Kính mời,2,thanh-hon,0900000002,\nChị Lan Anh,Thân mời,1,vu-quy,,\nGia đình Bác Tuấn,Trân trọng kính mời,4,vu-quy|thanh-hon,,\nBạn Hoàng Long,Thân mời,2,thanh-hon,,\nBạn Thu Trang,Thân mời,1,vu-quy,,\nAnh Đức Anh,Kính mời,2,thanh-hon,,\nChị Hải Yến,Thân mời,2,vu-quy|thanh-hon,,",
+  "sampleRsvps": [
+    { "eventSlug": "thanh-hon", "status": "attending", "partySize": 2 },
+    { "eventSlug": "vu-quy", "status": "declined", "partySize": 0 }
+  ],
+  "sampleWishes": [
+    "Chúc Minh Anh và Hoàng Nam trăm năm hạnh phúc, luôn yêu thương và đồng hành cùng nhau!",
+    "Mừng ngày vui của hai bạn, chúc gia đình nhỏ thật nhiều sức khỏe và niềm vui."
+  ]
+}

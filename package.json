@@ -1,0 +1,29 @@
+{
+  "name": "wedding-core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Wedding Core V1.1 — Independent Cloudflare Worker API + D1 backend for online wedding invitation studio",
+  "scripts": {
+    "dev": "wrangler dev",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "deploy:dry-run": "wrangler deploy --dry-run"
+  },
+  "dependencies": {
+    "hono": "^5.0.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "ajv": "^8.21.0",
+    "ajv-formats": "^3.0.1",
+    "docx": "^9.22.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

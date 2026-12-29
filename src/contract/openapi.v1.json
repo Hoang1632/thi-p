@@ -1,0 +1,284 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Wedding Core API",
+    "version": "1.0.0",
+    "description": "Independent backend API v1 for online wedding invitation studio. Strictly separated from wedding-templates static renderer."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "Local Wrangler Development Server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "AdminBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Opaque studio session token issued by POST /api/v1/admin/auth/login"
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": { "type": "string" },
+          "message": { "type": "string" },
+          "details": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "PublicInvitationResolveRequest": {
+        "type": "object",
+        "required": ["token"],
+        "properties": {
+          "token": { "type": "string", "minLength": 16, "maxLength": 256 }
+        }
+      },
+      "PublicRsvpRequest": {
+        "type": "object",
+        "required": ["token", "eventId", "status", "partySize", "requestId"],
+        "properties": {
+          "token": { "type": "string", "minLength": 16, "maxLength": 256 },
+          "eventId": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "status": { "type": "string", "enum": ["attending", "declined", "maybe"] },
+          "partySize": { "type": "integer", "minimum": 0, "maximum": 20 },
+          "note": { "type": "string", "maxLength": 300 },
+          "requestId": { "type": "string", "minLength": 8, "maxLength": 128 }
+        }
+      },
+      "PublicWishRequest": {
+        "type": "object",
+        "required": ["token", "message", "requestId"],
+        "properties": {
+          "token": { "type": "string", "minLength": 16, "maxLength": 256 },
+          "message": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "requestId": { "type": "string", "minLength": 8, "maxLength": 128 }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Service health check",
+        "responses": {
+          "200": { "description": "Healthy" }
+        }
+      }
+    },
+    "/api/v1/admin/auth/bootstrap": {
+      "post": {
+        "summary": "Create initial studio admin user (requires BOOTSTRAP_ADMIN_KEY header when no users exist)",
+        "responses": {
+          "201": { "description": "Studio admin created" },
+          "403": { "description": "Forbidden" },
+          "409": { "description": "Already bootstrapped" }
+        }
+      }
+    },
+    "/api/v1/admin/auth/login": {
+      "post": {
+        "summary": "Authenticate studio user and issue session bearer token",
+        "responses": {
+          "200": { "description": "Session issued" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
+    "/api/v1/admin/auth/logout": {
+      "post": {
+        "summary": "Revoke current studio session",
+        "security": [{ "AdminBearer": [] }],
+        "responses": {
+          "200": { "description": "Logged out" },
+          "401": { "description": "Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/admin/weddings": {
+      "get": {
+        "summary": "List weddings accessible to the authenticated studio user",
+        "security": [{ "AdminBearer": [] }],
+        "responses": { "200": { "description": "Wedding list" } }
+      },
+      "post": {
+        "summary": "Create a draft wedding project",
+        "security": [{ "AdminBearer": [] }],
+        "responses": {
+          "201": { "description": "Draft wedding created" },
+          "400": { "description": "Validation error" },
+          "409": { "description": "Slug conflict" }
+        }
+      }
+    },
+    "/api/v1/admin/weddings/{id}": {
+      "get": {
+        "summary": "Get wedding details, events, and latest revision (tenant-scoped)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Wedding detail" }, "403": { "description": "Forbidden" }, "404": { "description": "Not found" } }
+      },
+      "patch": {
+        "summary": "Update wedding draft content, template_id/version, or theme",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Wedding updated" }, "400": { "description": "Validation error" }, "403": { "description": "Forbidden" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/events": {
+      "post": {
+        "summary": "Create or upsert a wedding event (groom/bride/both)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "201": { "description": "Event created" }, "400": { "description": "Validation error" }, "403": { "description": "Forbidden" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/preview": {
+      "get": {
+        "summary": "Authenticated admin preview DTO of draft content (never uses real guest token)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Preview DTO" }, "403": { "description": "Forbidden" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/publish": {
+      "post": {
+        "summary": "Validate and publish an immutable revision snapshot without changing guest tokens",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Published revision created" }, "400": { "description": "Validation failed" }, "403": { "description": "Forbidden" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/import/preview": {
+      "post": {
+        "summary": "Parse, validate, normalize UTF-8 CSV and detect duplicate guest names without mutating DB",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Preview report with valid rows, errors, and duplicate warnings" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/import/commit": {
+      "post": {
+        "summary": "Commit validated guest CSV batch atomically with idempotency key and generate 128-bit tokens",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "201": { "description": "Batch committed" }, "200": { "description": "Idempotent replay" }, "400": { "description": "Validation error" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/invites": {
+      "post": {
+        "summary": "Issue, revoke, reissue, or decrypt (with strict admin auth) guest invitation token",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Invitation action completed" }, "404": { "description": "Not found" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/guests": {
+      "get": {
+        "summary": "Paginated guest list with active invite status and copyable link (tenant-scoped)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Paginated guests" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/rsvps": {
+      "get": {
+        "summary": "Paginated RSVPs and summary counts per event",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "RSVPs list and summary" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/wishes": {
+      "get": {
+        "summary": "Paginated private wishes for studio/authorized couple review",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Wishes list" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/export": {
+      "get": {
+        "summary": "Safe CSV export (formula-injection protected) for guests, rsvps, or wishes",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "type", "in": "query", "required": false, "schema": { "type": "string", "enum": ["guests", "rsvps", "wishes"] } }
+        ],
+        "responses": { "200": { "description": "UTF-8 CSV file" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/deliveries/preview": {
+      "post": {
+        "summary": "Generate shareable message/link preview via Share Adapter (no external send in V1)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Share preview payload" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/deliveries/mark-shared": {
+      "post": {
+        "summary": "Manually mark an invite as shared_manually (never marks as delivered)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Marked as shared_manually" } }
+      }
+    },
+    "/api/v1/admin/weddings/{id}/deliveries/mock-dispatch": {
+      "post": {
+        "summary": "V2 outbox simulation using mock adapter only (tests 429 retry backoff and permanent error halt)",
+        "security": [{ "AdminBearer": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Mock dispatch state recorded" } }
+      }
+    },
+    "/api/v1/public/invitation/resolve": {
+      "post": {
+        "summary": "Resolve published invitation DTO by opaque token in request body (Cache-Control: no-store)",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublicInvitationResolveRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Public Invitation DTO conforming to invitation.schema.json" },
+          "400": { "description": "Malformed request" },
+          "404": { "description": "Token not found, revoked, expired, or wedding unpublished" },
+          "429": { "description": "Rate limit exceeded" }
+        }
+      }
+    },
+    "/api/v1/public/rsvp": {
+      "post": {
+        "summary": "Create or update guest RSVP for an invited event (idempotent upsert)",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublicRsvpRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "RSVP saved" },
+          "400": { "description": "Validation error or partySize exceeds partySizeLimit" },
+          "404": { "description": "Token or event not accessible" },
+          "429": { "description": "Rate limit exceeded" }
+        }
+      }
+    },
+    "/api/v1/public/wishes": {
+      "post": {
+        "summary": "Submit guest wish independently from RSVP (private by default, XSS sanitized, idempotent)",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublicWishRequest" } } }
+        },
+        "responses": {
+          "201": { "description": "Wish created" },
+          "200": { "description": "Idempotent replay" },
+          "400": { "description": "Validation error" },
+          "404": { "description": "Token not found or revoked" },
+          "429": { "description": "Rate limit exceeded" }
+        }
+      }
+    }
+  }
+}
