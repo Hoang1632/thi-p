@@ -1,0 +1,135 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> wedding-core@1.0.0 test
+> vitest run tests/e2e/dot-review.test.ts
+
+
+ RUN  v5.1.2 /tmp/wedding-review-1229
+
+[vpw:warn] Missing required secrets: SESSION_SECRET, TOKEN_ENCRYPTION_KEY, BOOTSTRAP_ADMIN_KEY. Add them to .dev.vars, .env, or set as environment variables.
+stdout | tests/e2e/dot-review.test.ts > reissue keeps RSVP and counts one guest
+reissued RSVP count 0
+
+stdout | tests/e2e/dot-review.test.ts > reissue keeps RSVP and counts one guest
+reissue summary 2 4
+
+stdout | tests/e2e/dot-review.test.ts > stale retry cannot override newer RSVP
+status after stale request attending
+
+stderr | tests/e2e/dot-review.test.ts > failed import chunk cannot duplicate prior guests on retry
+{"message":"unhandled_worker_error","path":"/api/v1/admin/weddings/wed_580f3c11-3be2-411b-a61e-39cd2435df35/import/commit","error":"D1_ERROR: fake failure: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)"}
+
+stdout | tests/e2e/dot-review.test.ts > failed import chunk cannot duplicate prior guests on retry
+import 500 25 201 51
+
+stdout | tests/e2e/dot-review.test.ts > atomic limiter under concurrent requests
+concurrent permits 25
+
+stdout | tests/e2e/dot-review.test.ts > cannot RSVP to unpublished draft event
+visible event count, RSVP to draft 0 200
+
+ ❯ tests/e2e/dot-review.test.ts (5 tests | 5 failed) 336ms
+   × reissue keeps RSVP and counts one guest 101ms
+   × stale retry cannot override newer RSVP 76ms
+   × failed import chunk cannot duplicate prior guests on retry 73ms
+   × atomic limiter under concurrent requests 20ms
+   × cannot RSVP to unpublished draft event 52ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 5 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/e2e/dot-review.test.ts > reissue keeps RSVP and counts one guest
+AssertionError: expected [ +0, 2, 4 ] to deeply equal [ 1, 1, 2 ]
+
+- Expected
++ Received
+
+  [
+-   1,
+-   1,
++   0,
+    2,
++   4,
+  ]
+
+ ❯ tests/e2e/dot-review.test.ts:91:5
+     72|  console.log("visible event count, RSVP to draft",resolve.data.wedding…
+     73|  expect(r.status).toBe(404);
+     74| });
+       |    ^
+     75|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/5]⎯
+
+ FAIL  tests/e2e/dot-review.test.ts > stale retry cannot override newer RSVP
+AssertionError: expected 'attending' to be 'declined' // Object.is equality
+
+Expected: "declined"
+Received: "attending"
+
+ ❯ tests/e2e/dot-review.test.ts:120:45
+     72|  console.log("visible event count, RSVP to draft",resolve.data.wedding…
+     73|  expect(r.status).toBe(404);
+     74| });
+       |    ^
+     75|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/5]⎯
+
+ FAIL  tests/e2e/dot-review.test.ts > failed import chunk cannot duplicate prior guests on retry
+AssertionError: expected 51 to be 26 // Object.is equality
+
+- Expected
++ Received
+
+- 26
++ 51
+
+ ❯ tests/e2e/dot-review.test.ts:135:47
+     72|  console.log("visible event count, RSVP to draft",resolve.data.wedding…
+     73|  expect(r.status).toBe(404);
+     74| });
+       |    ^
+     75|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/5]⎯
+
+ FAIL  tests/e2e/dot-review.test.ts > atomic limiter under concurrent requests
+AssertionError: expected 25 to be less than or equal to 5
+ ❯ tests/e2e/dot-review.test.ts:142:38
+     72|  console.log("visible event count, RSVP to draft",resolve.data.wedding…
+     73|  expect(r.status).toBe(404);
+     74| });
+       |    ^
+     75|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/5]⎯
+
+ FAIL  tests/e2e/dot-review.test.ts > cannot RSVP to unpublished draft event
+AssertionError: expected 200 to be 404 // Object.is equality
+
+- Expected
++ Received
+
+- 404
++ 200
+
+ ❯ tests/e2e/dot-review.test.ts:166:45
+     72|  console.log("visible event count, RSVP to draft",resolve.data.wedding…
+     73|  expect(r.status).toBe(404);
+     74| });
+       |    ^
+     75|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/5]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  5 failed (5)
+   Start at  19:29:58
+   Duration  2.04s (transform 52%, tests 27%, setup 18%, worker 2%)
+
+npm notice
+npm notice New major version of npm available! 11.21.3 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
