@@ -107,19 +107,20 @@ export async function previewShareMessages(
 }
 
 async function isActiveInvite(db: D1Database, weddingId: string, inviteId: string): Promise<boolean> {
-  const nowIso = new Date().toISOString();
   const row = await db
     .prepare(
       `SELECT t.id
        FROM invitation_tokens t
        JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+       JOIN weddings w ON w.id = t.wedding_id
        WHERE t.id = ?
          AND t.wedding_id = ?
          AND t.revoked_at IS NULL
-         AND (t.expires_at IS NULL OR t.expires_at > ?)
-         AND g.active = 1`,
+         AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         AND g.active = 1
+         AND w.purged_at IS NULL`,
     )
-    .bind(inviteId, weddingId, nowIso)
+    .bind(inviteId, weddingId)
     .first<{ id: string }>();
   return Boolean(row);
 }
@@ -174,12 +175,24 @@ export async function markInviteSharedManually(
   const jobId = `dlv_${crypto.randomUUID()}`;
   const nowIso = new Date().toISOString();
 
-  await db
+  const insertRes = await db
     .prepare(
       `INSERT INTO delivery_jobs (
         id, wedding_id, invite_id, channel, message_revision, message_preview,
         idempotency_key, request_fingerprint, status, attempts, max_attempts, created_at, updated_at
-      ) VALUES (?, ?, ?, 'share_manual', 1, ?, ?, ?, 'shared_manually', 1, 1, ?, ?)`,
+      )
+      SELECT ?, ?, ?, 'share_manual', 1, ?, ?, ?, 'shared_manually', 1, 1, ?, ?
+      WHERE EXISTS (
+        SELECT 1
+        FROM invitation_tokens t
+        JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+        JOIN weddings w ON w.id = t.wedding_id
+        WHERE t.id = ? AND t.wedding_id = ?
+          AND t.revoked_at IS NULL
+          AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          AND g.active = 1
+          AND w.purged_at IS NULL
+      )`,
     )
     .bind(
       jobId,
@@ -190,8 +203,19 @@ export async function markInviteSharedManually(
       requestFingerprint,
       nowIso,
       nowIso,
+      input.inviteId,
+      weddingId,
     )
     .run();
+
+  if ((insertRes.meta.changes ?? 0) === 0) {
+    return {
+      ok: false as const,
+      status: 410 as const,
+      error: "WEDDING_PURGED",
+      message: "Wedding was purged or invitation is no longer active",
+    };
+  }
 
   await recordAuditEvent(db, {
     actorId,
@@ -321,14 +345,27 @@ export async function runMockOutboxDispatch(
   }
 
   const jobId = job?.id ?? `dlv_${crypto.randomUUID()}`;
+  let writeRes: D1Result;
   if (!job) {
-    await db
+    writeRes = await db
       .prepare(
         `INSERT INTO delivery_jobs (
           id, wedding_id, invite_id, channel, message_revision, message_preview,
           idempotency_key, request_fingerprint, status, attempts, max_attempts, next_retry_at,
           last_error, provider_receipt_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 1, 'mock-outbox-simulation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        SELECT ?, ?, ?, ?, 1, 'mock-outbox-simulation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1
+          FROM invitation_tokens t
+          JOIN guests g ON g.id = t.guest_id AND g.wedding_id = t.wedding_id
+          JOIN weddings w ON w.id = t.wedding_id
+          WHERE t.id = ? AND t.wedding_id = ?
+            AND t.revoked_at IS NULL
+            AND (t.expires_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', t.expires_at) > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            AND g.active = 1
+            AND w.purged_at IS NULL
+        )`,
       )
       .bind(
         jobId,
@@ -345,18 +382,30 @@ export async function runMockOutboxDispatch(
         receiptId,
         nowIso,
         nowIso,
+        input.inviteId,
+        weddingId,
       )
       .run();
   } else {
-    await db
+    writeRes = await db
       .prepare(
         `UPDATE delivery_jobs
          SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?,
              provider_receipt_id = ?, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ?
+           AND EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
       )
-      .bind(nextStatus, nextAttempt, nextRetryAt, lastError, receiptId, nowIso, jobId)
+      .bind(nextStatus, nextAttempt, nextRetryAt, lastError, receiptId, nowIso, jobId, weddingId)
       .run();
+  }
+
+  if ((writeRes.meta.changes ?? 0) === 0) {
+    return {
+      ok: false as const,
+      status: 410 as const,
+      error: "WEDDING_PURGED",
+      message: "Wedding was purged or invitation is no longer active",
+    };
   }
 
   await recordAuditEvent(db, {

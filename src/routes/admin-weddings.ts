@@ -256,12 +256,12 @@ export function createAdminWeddingRoutes() {
       : safeParseJsonObject(existing.draft_content_json);
 
     const nowIso = new Date().toISOString();
-    await c.env.DB.prepare(
+    const updateRes = await c.env.DB.prepare(
       `UPDATE weddings
        SET title = ?, bride_name = ?, groom_name = ?, timezone = ?,
            template_id = ?, template_version = ?, theme_json = ?,
            draft_content_json = ?, retention_days = ?, status = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND purged_at IS NULL`,
     )
       .bind(
         parsed.data.title !== undefined ? sanitizePlainText(parsed.data.title) : existing.title,
@@ -282,6 +282,13 @@ export function createAdminWeddingRoutes() {
         weddingId,
       )
       .run();
+
+    if ((updateRes.meta.changes ?? 0) === 0) {
+      return c.json(
+        { error: "WEDDING_PURGED", message: "Purged wedding is terminal and cannot be modified or reopened" },
+        410,
+      );
+    }
 
     await recordAuditEvent(c.env.DB, {
       actorId: admin.id,
@@ -335,12 +342,14 @@ export function createAdminWeddingRoutes() {
       .first<{ id: string }>();
 
     const eventId = existing?.id ?? `evt_${crypto.randomUUID()}`;
+    let writeRes: D1Result;
     if (existing) {
-      await c.env.DB.prepare(
+      writeRes = await c.env.DB.prepare(
         `UPDATE wedding_events
          SET side = ?, title = ?, local_datetime = ?, timezone = ?,
              venue = ?, address = ?, maps_url = ?, lunar_date_display = ?, sort_order = ?
-         WHERE id = ? AND wedding_id = ?`,
+         WHERE id = ? AND wedding_id = ?
+           AND EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
       )
         .bind(
           parsed.data.side,
@@ -354,14 +363,17 @@ export function createAdminWeddingRoutes() {
           parsed.data.sortOrder,
           eventId,
           weddingId,
+          weddingId,
         )
         .run();
     } else {
-      await c.env.DB.prepare(
+      writeRes = await c.env.DB.prepare(
         `INSERT INTO wedding_events (
           id, wedding_id, slug, side, title, local_datetime, timezone,
           venue, address, maps_url, lunar_date_display, sort_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
       )
         .bind(
           eventId,
@@ -376,8 +388,13 @@ export function createAdminWeddingRoutes() {
           parsed.data.mapsUrl ?? null,
           parsed.data.lunarDateDisplay ? sanitizePlainText(parsed.data.lunarDateDisplay) : null,
           parsed.data.sortOrder,
+          weddingId,
         )
         .run();
+    }
+
+    if ((writeRes.meta.changes ?? 0) === 0) {
+      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be modified" }, 410);
     }
 
     const saved = await c.env.DB.prepare(
@@ -418,9 +435,10 @@ export function createAdminWeddingRoutes() {
     }
 
     const mediaId = `med_${crypto.randomUUID()}`;
-    await c.env.DB.prepare(
+    const mediaWrite = await c.env.DB.prepare(
       `INSERT INTO media_assets (id, wedding_id, object_key, url, width, height, alt, sort_order, visibility)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)
        ON CONFLICT(wedding_id, object_key) DO UPDATE SET
          url = excluded.url, width = excluded.width, height = excluded.height,
          alt = excluded.alt, sort_order = excluded.sort_order, visibility = excluded.visibility`,
@@ -435,8 +453,13 @@ export function createAdminWeddingRoutes() {
         sanitizePlainText(parsed.data.alt),
         parsed.data.sortOrder,
         parsed.data.visibility,
+        weddingId,
       )
       .run();
+
+    if ((mediaWrite.meta.changes ?? 0) === 0) {
+      return c.json({ error: "WEDDING_PURGED", message: "Purged wedding cannot be modified" }, 410);
+    }
 
     const saved = await c.env.DB.prepare(
       "SELECT * FROM media_assets WHERE wedding_id = ? AND object_key = ?",
@@ -519,13 +542,15 @@ export function createAdminWeddingRoutes() {
 
     const result = await publishWeddingRevision(c.env.DB, weddingId, admin.id);
     if (!result.ok) {
+      const status = result.status ?? 400;
+      const errCode = status === 410 ? "WEDDING_PURGED" : status === 404 ? "NOT_FOUND" : "VALIDATION_ERROR";
       return c.json(
         {
-          error: "VALIDATION_ERROR",
+          error: errCode,
           message: result.error,
           ...(result.validationErrors ? { details: { validationErrors: result.validationErrors } } : {}),
         },
-        400,
+        status,
       );
     }
 

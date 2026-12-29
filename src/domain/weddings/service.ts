@@ -200,7 +200,7 @@ export async function publishWeddingRevision(
   actorId: string,
 ): Promise<
   | { ok: true; revision: PublicationRevisionRow }
-  | { ok: false; error: string; validationErrors?: string[] }
+  | { ok: false; status?: 400 | 404 | 410; error: string; validationErrors?: string[] }
 > {
   const wedding = await db
     .prepare("SELECT * FROM weddings WHERE id = ?")
@@ -208,15 +208,20 @@ export async function publishWeddingRevision(
     .first<WeddingRow>();
 
   if (!wedding) {
-    return { ok: false, error: "Wedding not found" };
+    return { ok: false, status: 404, error: "Wedding not found" };
   }
   if (wedding.purged_at !== null) {
-    return { ok: false, error: "Wedding has been permanently purged and cannot be published" };
+    return {
+      ok: false,
+      status: 410,
+      error: "Wedding has been permanently purged and cannot be published",
+    };
   }
 
   if (!isValidIanaTimezone(wedding.timezone)) {
     return {
       ok: false,
+      status: 400,
       error: "Invalid wedding timezone",
       validationErrors: [`wedding.timezone "${wedding.timezone}" is not a valid IANA timezone`],
     };
@@ -244,6 +249,7 @@ export async function publishWeddingRevision(
   if (validationErrors.length > 0) {
     return {
       ok: false,
+      status: 400,
       error: validationErrors[0]!,
       validationErrors,
     };
@@ -254,12 +260,14 @@ export async function publishWeddingRevision(
   const nowIso = new Date().toISOString();
   const validatedJson = JSON.stringify(snapshot);
 
-  await runAtomicBatch(db, [
+  // Atomic SQL commit-time guard: neither revision insert nor status update commits if wedding was purged concurrently
+  const batchRes = await runAtomicBatch(db, [
     db
       .prepare(
         `INSERT INTO publication_revisions
          (id, wedding_id, revision_number, template_id, template_version, validated_content_json, published_by, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
       )
       .bind(
         revId,
@@ -270,15 +278,24 @@ export async function publishWeddingRevision(
         validatedJson,
         actorId,
         nowIso,
+        weddingId,
       ),
     db
       .prepare(
         `UPDATE weddings
          SET status = 'published', published_revision_id = ?, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND purged_at IS NULL`,
       )
       .bind(revId, nowIso, weddingId),
   ]);
+
+  if ((batchRes[0]?.meta.changes ?? 0) === 0 || (batchRes[1]?.meta.changes ?? 0) === 0) {
+    return {
+      ok: false,
+      status: 410,
+      error: "Wedding has been permanently purged and cannot be published",
+    };
+  }
 
   await recordAuditEvent(db, {
     actorId,

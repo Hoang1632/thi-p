@@ -246,15 +246,34 @@ export async function commitGuestImport(
   // Step 1: Reserve idempotency key with fenced lease_generation BEFORE mutating any guest rows
   let reservedFresh = false;
   try {
-    await db
+    const reserveRes = await db
       .prepare(
         `INSERT INTO guest_imports (
           id, wedding_id, status, request_fingerprint, lease_generation,
           counts_json, errors_json, result_json, idempotency_key, created_by, created_at, updated_at
-        ) VALUES (?, ?, 'in_progress', ?, 1, '{}', '[]', '{}', ?, ?, ?, ?)`,
+        )
+        SELECT ?, ?, 'in_progress', ?, 1, '{}', '[]', '{}', ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL AND status != 'archived')`,
       )
-      .bind(importId, weddingId, requestFingerprint, input.idempotencyKey, actorId, nowIso, nowIso)
+      .bind(
+        importId,
+        weddingId,
+        requestFingerprint,
+        input.idempotencyKey,
+        actorId,
+        nowIso,
+        nowIso,
+        weddingId,
+      )
       .run();
+    if ((reserveRes.meta.changes ?? 0) === 0) {
+      return {
+        ok: false,
+        status: 410,
+        error: "WEDDING_PURGED",
+        message: "Wedding was purged or archived before import reservation",
+      };
+    }
     reservedFresh = true;
     myLeaseGeneration = 1;
   } catch (err) {

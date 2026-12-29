@@ -253,18 +253,22 @@ export async function issueOrReissueGuestToken(
       db
         .prepare(
           `INSERT OR IGNORE INTO invitations (id, wedding_id, guest_id, created_at)
-           VALUES (?, ?, ?, ?)`,
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
         )
-        .bind(`invid_${guestId}`, weddingId, guestId, attemptNow),
+        .bind(`invid_${guestId}`, weddingId, guestId, attemptNow, weddingId),
     ];
 
     if (mode === "reissue") {
       statements.push(
         db
           .prepare(
-            "UPDATE invitation_tokens SET revoked_at = ? WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL",
+            `UPDATE invitation_tokens
+             SET revoked_at = ?
+             WHERE wedding_id = ? AND guest_id = ? AND revoked_at IS NULL
+               AND EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
           )
-          .bind(attemptNow, weddingId, guestId),
+          .bind(attemptNow, weddingId, guestId, weddingId),
       );
     }
 
@@ -273,7 +277,13 @@ export async function issueOrReissueGuestToken(
         .prepare(
           `INSERT INTO invitation_tokens (
             id, wedding_id, guest_id, token_hash, token_ciphertext, token_iv, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM weddings w
+            JOIN guests g ON g.wedding_id = w.id AND g.id = ? AND g.active = 1
+            WHERE w.id = ? AND w.purged_at IS NULL
+          )`,
         )
         .bind(
           inviteId,
@@ -283,11 +293,22 @@ export async function issueOrReissueGuestToken(
           encrypted.ciphertext,
           encrypted.iv,
           expiresAt ?? null,
+          guestId,
+          weddingId,
         ),
     );
 
     try {
-      await runAtomicBatch(db, statements);
+      const batchRes = await runAtomicBatch(db, statements);
+      const tokenInsertRes = batchRes[batchRes.length - 1];
+      if ((tokenInsertRes?.meta.changes ?? 0) === 0) {
+        return {
+          ok: false,
+          status: 410,
+          error: "WEDDING_PURGED",
+          message: "Wedding was purged or guest is no longer active",
+        };
+      }
 
       await recordAuditEvent(db, {
         actorId,
@@ -342,10 +363,17 @@ export async function revokeInviteToken(
 
   if (!existing) return false;
 
-  await db
-    .prepare("UPDATE invitation_tokens SET revoked_at = ? WHERE id = ? AND wedding_id = ?")
-    .bind(new Date().toISOString(), inviteId, weddingId)
+  const revokeRes = await db
+    .prepare(
+      `UPDATE invitation_tokens
+       SET revoked_at = ?
+       WHERE id = ? AND wedding_id = ?
+         AND EXISTS (SELECT 1 FROM weddings WHERE id = ? AND purged_at IS NULL)`,
+    )
+    .bind(new Date().toISOString(), inviteId, weddingId, weddingId)
     .run();
+
+  if ((revokeRes.meta.changes ?? 0) === 0) return false;
 
   await recordAuditEvent(db, {
     actorId,
